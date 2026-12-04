@@ -24,3 +24,74 @@ You can add options to executable code like thisins
 ```
 
 The `echo: false` option disables the printing of code (only output is displayed).
+
+## Install packages
+
+Load the required packages.
+
+```{r}
+library("msqrob2")
+library("QFeatures")
+library("limma")
+library("arm")
+library("brglm2")
+library("logistf")
+library("lme4")
+```
+
+## Initial functions
+
+Load the predefined functions.
+
+```{r}
+## y: counts per sample, n: number of peptides, X: design matrix
+fit_baseline <- function(y, n, X, priorCount = 0.1) {
+f <- suppressWarnings(
+  glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
+)
+W <- f$weights
+list(
+  coef = f$coefficients,
+  vcov = solve(crossprod(X * sqrt(W))), # (X'WX)^-1
+  dispersion = f$deviance / f$df.residual, # deviance-based, as msqrob2
+  df = f$df.residual
+)
+}
+```
+
+```{r}
+# Evaluation harness
+test_contrast <- function(fits, L, bound = TRUE) {
+  disp <- sapply(fits, `[[`, "dispersion")
+  df <- sapply(fits, `[[`, "df")
+  ok <- is.finite(disp) & df > 0
+  sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
+  vpost <- dfpost <- rep(NA_real_, length(fits))
+  vpost[ok] <- sq$var.post
+  dfpost[ok] <- sq$df.prior + df[ok]
+  if (bound) {
+    hit <- which(vpost < 1)
+    vpost[hit] <- 1; dfpost[hit] <- Inf
+  }
+  est <- sapply(fits, function(f) sum(L * f$coef))
+  se <- sqrt(sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))) * sqrt(vpost)
+  t <- est / se
+  data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
+}
+```
+
+```{r}
+# Simulated dataset 
+simulate_dataset <- function(nProt, nPerGroup, npep, alpha, beta,
+sdPep, sdSample) {
+  x <- rep(0:1, each = nPerGroup)
+  u <- rnorm(length(x), 0, sdSample) # shared by all proteins
+  y <- t(sapply(seq_len(nProt), function(i) {
+    b <- rnorm(npep[i], 0, sdPep)
+    eta <- outer(alpha[i] + b, beta[i] * x + u, "+")
+    colSums(matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i]))
+  }))
+  list(y = y, n = npep, x = x, truth = beta != 0)
+}
+```
+
