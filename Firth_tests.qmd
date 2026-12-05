@@ -34,28 +34,13 @@ library(logistf)
 library(lme4)
 ```
 
-## Firth function
+## Data
 
 ```{r}
-fit_firth <- function(y, n, X, type = "AS_mean") {
-  f <- brglm2::brglmFit(
-    x = X, y = y / n, weights = rep_len(n, length(y)),
-    family = binomial(),
-    control = list(type = type)
-  )
-  W <- f$weights
-  list(
-    coef = f$coefficients,
-    vcov = solve(crossprod(X * sqrt(W))),
-    dispersion = f$deviance / f$df.residual,
-    df = f$df.residual
-  )
-}
 
-fits <- lapply(seq_len(nrow(sim$y)), function(i)
-  fit_firth(sim$y[i, ], sim$n[i], model.matrix(~ sim$x)))
-res <- test_contrast(fits, L = c(0, 1))
 ```
+
+## Functions that I will need
 
 ```{r}
 test_contrast <- function(fits, L, bound = TRUE) {
@@ -67,21 +52,189 @@ test_contrast <- function(fits, L, bound = TRUE) {
   vpost[ok] <- sq$var.post
   dfpost[ok] <- sq$df.prior + df[ok]
   if (bound) {
-    hit <- which(vpost < 1)
+    hit <- which(vpost < 1) 
     vpost[hit] <- 1; dfpost[hit] <- Inf
   }
   est <- sapply(fits, function(f) sum(L * f$coef))
-  se <- sqrt(sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))) *
-    sqrt(vpost)
+  se <- sqrt(sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))) * sqrt(vpost)
   t <- est / se
   data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
 }
 ```
 
-```{r}
-y <- c(0, 0, 0, 10, 10, 10)
-X <- model.matrix(~ factor(rep(c("A", "B"), each = 3)))
+## Firth function
 
-fit_firth(y, n = 10, X)
-fit_baseline(y, n = 10, X)
+"El prior de Jeffreys penaliza las estimaciones extremas, proporcionalmente a la raíz del determinante de la información de Fisher, y garantiza β finitos. Los coeficientes se estiman en la escala logit, así que el efecto entre condiciones es un log odds ratio."
+
+Fit base
+
+```{r}
+## y: counts per sample, n: number of peptides, X: design matrix
+fit_baseline <- function(y, n, X, priorCount = 0.1) {
+  f <- suppressWarnings(
+    glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
+  )
+  W<- f$weights
+  list(
+    coef = f$coefficients,
+    vcov = solve(crossprod(X * sqrt(W))), # (X'WX)^-1
+    dispersion = f$deviance / f$df.residual, # deviance-based, as msqrob2
+    df = f$df.residual
+  )
+}
+
 ```
+
+Firht's fit
+
+```{r}
+fit_firth <- function(y, n, X) {
+  f <- brglm2::brglmFit(
+    x = X, 
+    y = y / n, # proporción de pçetidos en la proteina = cbind(y, n - y)
+    weights = rep_len(n, length(y)), # número de peptidos detectados en la proporción
+    family = binomial(),
+    control = list(type = "AS_mean")
+  )
+  
+  # this is the same but the previous way to do it is more direct since we have the matrix design as an argument of the function
+  # f <- glm(cbind(y, n - y) ~ 0 + X, family = binomial(),
+  #          method = "brglmFit", type = "AS_mean")
+  
+  W <- f$weights
+  list(
+    coef = f$coefficients,
+    vcov = solve(crossprod(X * sqrt(W))),
+    dispersion = f$deviance / f$df.residual,
+    df = f$df.residual
+  )
+}
+
+
+```
+
+### Aplicar firth a los datos
+
+```{r}
+# Aplica fit_firth() a cada proteína de la simulación, una por una, y guarda los resultados en una lista.
+X <- model.matrix(~ sim$x)
+fits <- list()
+for (i in seq_len(nrow(sim$y))) {
+  fits[[i]] <- fit_firth(sim$y[i, ], sim$n[i], X)
+}
+res <- test_contrast(fits, L = c(0, 1))
+```
+
+## LRT function
+
+```{r}
+# LRT clásico (sin penalizar)
+lr_ml <- function(y, n, x, priorCount = 0) {
+  resp <- cbind(y, n - y) + priorCount # dos columnas detectados y no detectados
+  full <- suppressWarnings(glm(resp ~ x, family = binomial())) #modelo completo
+  null <- suppressWarnings(glm(resp ~ 1, family = binomial())) #modelo nulo: una sola p para todas las muestras (β₁ = 0)
+  null$deviance - full$deviance
+}
+
+
+
+```
+
+## LRT penalized
+
+```{r}
+# LRT penalizado (Firth) con logistf
+lr_firth <- function(y, n, x) {
+  d <- data.frame(det = rep(c(1, 0), each = length(y)),
+                  x   = c(x, x),
+                  w   = c(y, n - y))
+  d <- d[d$w > 0, ] # quita filas con 0 peptidos
+  tryCatch({
+    f <- logistf::logistf(det ~ x, data = d, weights = w)
+    # pasa el p-valor del LRT penalizado a estadístico chi-cuadrado
+    # qchisq(unname(f$prob["x"]), df = 1, lower.tail = FALSE) # deshacer chi cuadradro porque logistf te da directamente un p-valor, y tú necesitas el estadístico LR para corregirlo por la dispersión antes de calcular el p-valor final.
+    # se peude sustituir por 
+    2 * abs(diff(f$loglik))  
+  }, error = function(e) NA_real_)
+}
+```
+
+Claude:
+
+Dos matices:
+
+- **Es una aproximación.** Con 3 muestras por grupo, pocos péptidos o separación, puede no cumplirse bien. Comprobadlo en las simulaciones: en las proteínas nulas, la proporción con p \< 0.05 debería rondar el 5 %.
+
+- **En `test_lrt()` se usa una F**, `F = LR / φpost` con 1 y `dfpost` grados de libertad, para tener en cuenta que φ también se estima. Cuando `dfpost = ∞` y `φpost = 1`, queda exactamente la χ² con 1 grado de libertad. Esta corrección por quasi-verosimilitud aplicada a un LR penalizado es también una aproximación que conviene mencionar en el informe.
+
+## Testear como en test_contrast
+
+`test_contrast()` solo sirve para hacer el wald test. `test_lrt()` está modificado para que haga LRT o LRT penalizado
+
+```{r}
+test_lrt <- function(LR, fits, bound = TRUE) {
+  disp <- sapply(fits, `[[`, "dispersion")
+  df   <- sapply(fits, `[[`, "df")
+  ok <- is.finite(disp) & df > 0
+  sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
+  vpost <- dfpost <- rep(NA_real_, length(fits))
+  vpost[ok]  <- sq$var.post
+  dfpost[ok] <- sq$df.prior + df[ok]
+  if (bound) {
+    hit <- which(vpost < 1)
+    vpost[hit] <- 1; dfpost[hit] <- Inf
+  }
+  Fstat <- LR / vpost
+  data.frame(LR, F = Fstat, df = dfpost,
+             p = pf(Fstat, 1, dfpost, lower.tail = FALSE))
+}
+```
+
+### Ejemplo uso de test_lrt()
+
+```{r}
+LR <- sapply(seq_len(nrow(sim$y)), function(i)
+  lr_firth(sim$y[i, ], sim$n[i], sim$x)) # poner lr_firth o lr_lm
+
+res_lrt <- test_lrt(LR, fits)   # fits obtenido con fit_firth
+```
+
+### PRobar con diferentes tipos de datos hand made
+
+- separated
+
+- quasi separated
+
+- non-separated
+
+  ```{r}
+  x <- rep(0:1, each = 3)
+  X <- model.matrix(~ x)
+  n <- 10
+
+  cases <- list(
+    completa = c(0, 0, 0, 10, 10, 10),
+    cuasi    = c(0, 0, 0,  4,  5,  6),
+    sin_sep  = c(2, 3, 1,  7,  8,  9)
+  )
+
+  check <- function(y) {
+    ml <- suppressWarnings(glm(cbind(y, n - y) ~ x, family = binomial()))
+    b  <- fit_baseline(y, n, X)
+    f  <- fit_firth(y, n, X)
+    est <- c(b$coef[2], f$coef[2])
+    se  <- sqrt(c(b$vcov[2, 2], f$vcov[2, 2]))
+    data.frame(
+      method     = c("ML", "baseline", "firth"),
+      beta       = c(coef(ml)[2], est),
+      se         = c(sqrt(vcov(ml)[2, 2]), se),
+      p_wald     = c(summary(ml)$coefficients[2, 4], 2 * pnorm(-abs(est / se))),
+      dispersion = c(ml$deviance / ml$df.residual, b$dispersion, f$dispersion)
+    )
+  }
+
+  lapply(cases, check)
+  sapply(cases, function(y) pchisq(lr_firth(y, n, x), 1, lower.tail = FALSE))
+  ```
+
+## Métricas
