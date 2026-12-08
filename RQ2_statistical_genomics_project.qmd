@@ -94,3 +94,11 @@ X    <- model.matrix(~ factor(sim$x))
 fits <- lapply(1:nProt, function(i) fit_baseline(sim$y[i, ], sim$n[i], X))
 res  <- test_contrast(fits, L = c(0, 1))
 ```
+
+```{r}
+disp <- sapply(fits, `[[`, "dispersion")
+summary(disp)
+mean(disp < 1, na.rm = TRUE)   # fracción con subdispersión
+hist(disp, breaks = 50)
+```
+
