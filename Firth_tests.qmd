@@ -112,6 +112,19 @@ qf <- aggregateFeatures(qf,
                         na.rm = TRUE,
                         name = "proteins"
 )
+# 2. Extraer la matriz de valores cuantitativos agregados
+assay(qf[["proteins"]])
+
+# 3. Extraer la matriz que indica cuántos péptidos se sumaron por proteína y muestra
+y <- aggcounts(qf[["proteins"]])
+# cnt <- qf[["proteinCounts"]]
+# 
+# y <- assay(cnt)                    # proteínas x muestras: péptidos detectados
+n <- rowData(qf[["proteins"]])$.n               # péptidos por proteína
+names(n) <- rownames(cnt)
+
+# x <- as.numeric(colData(qf)$condition == "6B")   # ajusta el nombre y el nivel
+# head(qf[['proteins']])
 ```
 
 ## Functions that I will need
@@ -191,7 +204,7 @@ fit_firth <- function(y, n, X) {
 
 ```{r}
 # Aplica fit_firth() a cada proteína de la simulación, una por una, y guarda los resultados en una lista.
-X <- model.matrix(~ sim$x)
+X <- model.matrix(~ annot$condition)
 fits <- list()
 for (i in seq_len(nrow(sim$y))) {
   fits[[i]] <- fit_firth(sim$y[i, ], sim$n[i], X)
