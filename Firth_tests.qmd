@@ -83,6 +83,37 @@ peptides <- peptides |>
 )
 ```
 
+```{r}
+qf <- zeroIsNA(qf, "peptides") # convert 0 to NA
+qf <- logTransform(qf, base = 2, i = "peptides", name = "peptides_log")
+qf <- filterFeatures(
+  qf, ~ Proteins != "" & ## Remove failed protein inference
+    !grepl(";", Proteins)) ## Remove protein groups
+qf <- filterFeatures(qf, ~ Reverse != "+" & ## Remove decoys
+                       Potential.contaminant != "+") ## Remove contaminants
+nNaRes <- nNA(qf, "peptides")
+range(nNaRes$nNAcols$pNA)
+nObs <- 3
+n <- ncol(qf[["peptides_log"]])
+(qf <- filterNA(qf, i = "peptides_log", pNA = (n - nObs) / n))
+
+
+qf <- sweep( #Subtract log2 norm factor column-by-column (MARGIN = 2)
+  qf,
+  MARGIN = 2,
+  STATS = nfLogMedianOfRatios(qf,"peptides_log"),
+  i = "peptides_log",
+  name = "peptides_norm"
+)
+
+qf <- aggregateFeatures(qf,
+                        i = "peptides_norm", 
+                        fcol = "Proteins", 
+                        na.rm = TRUE,
+                        name = "proteins"
+)
+```
+
 ## Functions that I will need
 
 ```{r}
