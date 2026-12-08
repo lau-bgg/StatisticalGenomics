@@ -1,12 +1,10 @@
 ---
-title: "Firtz"
+title: "Firth"
 format: html
 editor: visual
 ---
 
 ## Installing packages
-
-trying git
 
 ```{r}
 # Borrar índices temporales corruptos
@@ -32,12 +30,57 @@ library(arm)
 library(brglm2)
 library(logistf)
 library(lme4)
+library(mitml)
+library("QFeatures")  
+library("dplyr") 
+library("tidyr")
+library("ggplot2")
+library("msqrob2")    
+library("stringr")
+library("ExploreModelMatrix")
+library("MsCoreUtils") 
+library("matrixStats")
+library("patchwork")
+library("kableExtra")
+library("ComplexHeatmap")
+library("purrr")
+library("tibble")
+library("scater")
+library("ggcorrplot")
 ```
 
 ## Data
 
 ```{r}
+peptideFile <- "https://github.com/statOmics/msqrob2data/raw/refs/heads/main/dda/cptacAvsB_lab3/peptides.txt"
+peptides <- data.table::fread(peptideFile, 
+                              check.names = TRUE, 
+                              integer64 = "double")
+head(peptides)
+```
 
+```{r}
+quantCols <- grep("Intensity[.]", names(peptides), value = TRUE)
+peptides <- peptides |> 
+  mutate(species = grepl(pattern = "UPS",Proteins) |> 
+           as.factor() |>
+           recode("TRUE"="ups","FALSE" = "yeast"))
+```
+
+```{r}
+(annot <- data.frame(quantCols = quantCols) |> #1.
+    mutate(sampleId = gsub("Intensity[.]6","", quantCols), #2. 
+           condition = substr(sampleId,1,1), #3.
+           rep = substr(sampleId, 3, 3)) #4.
+)
+```
+
+```{r}
+(qf <- readQFeatures(assayData = peptides, 
+                     colData = annot,
+                     name = "peptides",
+                     fnames = "Sequence")
+)
 ```
 
 ## Functions that I will need
