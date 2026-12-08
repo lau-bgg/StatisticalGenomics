@@ -392,3 +392,106 @@ Brief summary of input parameters of simulate_dataset() function:
 +-----------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
 : Parameters used by simulate_dataset() function (input)
+
+Now I will create the most simple cases to visualize the underdispersion and overdispersion problems.
+
+```{r}
+# Common variables to all cases:
+#arbitrary values.
+nProt <- 500 
+nPerGroup <- 3
+npep  = rep(15, nProt) # All proteins will have 15 peptides (arbitrary but constant to keep it simple)
+# alpha will be cero to center the distribution of logits. (in all proteins)
+alpha = rep(0, nProt)
+# beta will be cero to all proteins (no difference for any proteins; all proteins are under null hypothesis), to keep it simple and not make interference with over/under dispersion.
+beta  = rep(0, nProt)
+#sdPep and sdSample will change in the different cases.
+```
+
+```{r}
+# Create the datasets!
+set.seed(2004)
+# Control dataset without effects
+d_control = simulate_dataset(nProt, nPerGroup,
+                            npep  = npep,
+                            alpha = alpha,
+                            beta  = beta,
+                            sdPep = 0, sdSample = 0)
+set.seed(2004)
+## dataset underdispersion, High sdPep value.
+d_under = simulate_dataset(nProt, nPerGroup,
+                            npep  = npep,
+                            alpha = alpha,
+                            beta  = beta,
+                            sdPep = 3, sdSample = 0)
+set.seed(2004)
+## dataset overdispersion: High sdSample
+d_over = simulate_dataset(nProt, nPerGroup,
+                          npep  = npep,
+                          alpha = alpha,
+                          beta  = beta,
+                           sdPep = 0, sdSample = 1)
+```
+
+```{r}
+# A function that will output the dispersion of a given simulated dataset
+disp_of_dataset = function(dataset) {
+  # Design the model of this dataset
+  X <- model.matrix(~ factor(dataset$x))
+  #Apply fit_baseline() function for each protein.
+  fits_ds <- lapply(seq_len(nrow(dataset$y)), function(i)
+    fit_baseline(dataset$y[i, ], dataset$n[i], X))
+  #return the dispersion of this dataset
+  disp_ds <- sapply(fits_ds, `[[`, "dispersion")
+  return(disp_ds)
+}
+
+```
+
+```{r}
+# Apply the function to all the datasets:
+disp_control <- disp_of_dataset(d_control)
+disp_under <- disp_of_dataset(d_under)
+disp_over  <- disp_of_dataset(d_over)
+
+# Results of all the datasets:
+
+# Control
+cat(sprintf("---- Control ----\n"))
+print(summary(disp_control))
+cat(sprintf("Proportion of proteins with dispersion below 1: %.3f\n", mean(disp_control < 1)))
+cat(sprintf("Proportion of proteins with dispersion above 1: %.3f\n", mean(disp_control > 1)))
+# Expected: around 0.5
+
+
+# Underdispersion
+cat(sprintf("\n---- Underdispersion ----\n"))
+print(summary(disp_under))
+cat(sprintf("Proportion of proteins with dispersion below 1: %.3f\n", mean(disp_under < 1)))
+#Expected: most of them below 1 (proportion ~= 1)
+
+
+# Overdispersion
+cat(sprintf("\n---- Overdispersion ----\n"))
+print(summary(disp_over))
+cat(sprintf("Proportion of proteins with dispersion above 1: %.3f\n", mean(disp_over > 1)))
+# Expected: most of them above 1 (proportion ~= 1)
+```
+
+```{r}
+# Boxplot to compare the 3 distributions of dispersions (across all proteins of each dataset)
+boxplot(list(Control = disp_control,
+             Underdispersion = disp_under,
+             Overdispersion = disp_over),
+        ylab = "Dispersion (deviance / df)",
+        main = "Dispersion by dataset")
+abline(h = 1, lty = 2, col = "red") # include a line in dispersion = 1
+
+```
+
+```{r}
+#Saving the simple cases (datasets) as RDS objects.
+saveRDS(d_control,"dataset_control_simple_ALL_NULL.rds")
+saveRDS(d_under,"dataset_underdispersion_simple_ALL_NULL.rds")
+saveRDS(d_over,"dataset_overdispersion_simple_ALL_NULL.rds")
+```
