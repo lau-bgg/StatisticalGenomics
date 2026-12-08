@@ -5,23 +5,370 @@ format: html
 editor: visual
 ---
 
-## Quarto
-
-Quarto enables you to weave together content and executable code into a finished document. To learn more about Quarto see <https://quarto.org>.
-
-## Running Code
-
-When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
+## Packages installation
 
 ```{r}
-1 + 1
+# Run to install not installed packages.
+libs = c("msqrob2","QFeatures","limma","arm","brglm2", "logistf","lme4")
+
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager")
+}
+
+# Check what is not installed
+not_installed <- libs[!libs %in% rownames(installed.packages())]
+
+# Installing
+if (length(not_installed) > 0) {
+  message("Installing: ", paste(not_installed, collapse = ", "))
+  BiocManager::install(not_installed, ask = FALSE, update = FALSE)
+} else {
+  message("Already installed every package")
+}
 ```
 
-You can add options to executable code like this
+## Packages loading.
 
 ```{r}
-#| echo: false
-2 * 2
+for (lib in libs){
+  # Load every package in libs vector.
+  library(lib,character.only = TRUE, quietly = TRUE) 
+  cat(sprintf("Package %s loaded!\n",lib))
+}
 ```
 
-The `echo: false` option disables the printing of code (only output is displayed).
+# Common interface.
+
+Establish the common functions that will be used during the whole project.
+
+```{r}
+# Functions of the common interface:
+
+#fit_baseline is the equivalent to msqrobGlm()
+## y: counts per sample, n: number of peptides, X: design matrix
+fit_baseline <- function(y, n, X, priorCount = 0.1) {
+  f <- suppressWarnings(
+    glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
+  )
+  W <- f$weights
+  list(
+    coef = f$coefficients,
+    vcov = solve(crossprod(X * sqrt(W))), # (X'WX)^-1
+    dispersion = f$deviance / f$df.residual, # deviance-based, as msqrob2
+    df = f$df.residual
+  )
+}
+
+# test_contrast is the harness function, common to evaluate all the methods under the same function.
+
+test_contrast <- function(fits, L, bound = TRUE) {
+  disp <- sapply(fits, `[[`, "dispersion")
+  df <- sapply(fits, `[[`, "df")
+  ok <- is.finite(disp) & df > 0
+  sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
+  vpost <- dfpost <- rep(NA_real_, length(fits))
+  vpost[ok] <- sq$var.post
+  dfpost[ok] <- sq$df.prior + df[ok]
+  if (bound) {
+    hit <- which(vpost < 1)
+    vpost[hit] <- 1; dfpost[hit] <- Inf
+  }
+  est <- sapply(fits, function(f) sum(L * f$coef))
+  se <- sqrt(sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))) *
+    sqrt(vpost)
+  t <- est / se
+  data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
+}
+
+## Simulation of the dataset:
+
+simulate_dataset <- function(nProt, nPerGroup, npep, alpha, beta,
+                             sdPep, sdSample) {
+  x <- rep(0:1, each = nPerGroup)
+  u <- rnorm(length(x), 0, sdSample) # shared by all proteins
+  y <- t(sapply(seq_len(nProt), function(i) {
+    b <- rnorm(npep[i], 0, sdPep)
+    eta <- outer(alpha[i] + b, beta[i] * x + u, "+")
+    colSums(matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i]))
+  }))
+  list(y = y, n = npep, x = x, truth = beta != 0)
+}
+
+
+```
+
+# RQ1
+
+## Recreation of the problem using pe data.
+
+```{r}
+#load pe data.
+data(pe)
+pe
+```
+
+Now we inspect the pe object.
+
+```{r}
+colnames(colData(pe))  
+colData(pe)            
+table(colData(pe)$condition)   
+names(pe)
+```
+
+```{r}
+#Inspect peptide assay
+
+set1 <- pe[["peptide"]]      
+set1
+
+dim(set1)
+colnames(set1)            
+head(rownames(set1))
+```
+
+```{r}
+head(rowData(set1)$Proteins)
+```
+
+```{r}
+m <- assay(set1)
+summary(as.vector(m))
+```
+
+Few comprobations to test if changing parameter fun outputs the same or not. (Everything was True, not needed to run again
+
+```{r}
+# pe1 <- aggregateFeatures(pe, "peptide", "Proteins", name = "p_sum",
+#                          fun = colSums, na.rm = TRUE)
+# pe2 <- aggregateFeatures(pe, "peptide", "Proteins", name = "p_mean",
+#                          fun = colMeans, na.rm = TRUE)
+# pe3 <- aggregateFeatures(pe, "peptide", "Proteins", name = "p_nona",
+#                          fun = colSums)   # sin na.rm
+# 
+# all.equal(aggcounts(pe1[["p_sum"]]),  aggcounts(pe2[["p_mean"]]))
+# all.equal(aggcounts(pe1[["p_sum"]]),  aggcounts(pe3[["p_nona"]]))
+# se <- pe1[["p_sum"]]
+# y  <- aggcounts(se)
+# n  <- rowData(se)$.n
+# 
+# pep   <- assay(pe[["peptide"]])
+# prot  <- rowData(pe[["peptide"]])$Proteins
+# y_man <- rowsum(1 * !is.na(pep), group = prot)
+# n_man <- as.vector(table(prot)[rownames(y_man)])
+# 
+# all.equal(unname(as.matrix(y)[rownames(y_man), ]), unname(y_man))
+# all(n[match(rownames(y_man), rownames(y))] == n_man)
+# all(y <= n)
+```
+
+```{r}
+#Agregate peptides to proteins:
+
+pe <- aggregateFeatures(
+  pe,
+  i    = "peptide",
+  fcol = "Proteins",
+  name = "proteinCount",
+  fun  = colSums,
+  na.rm = TRUE
+)
+
+# Extract relevant data that will be used by fit_baseline()
+
+se <- pe[["proteinCount"]]
+y <- aggcounts(se)
+n <- rowData(se)$.n
+X <- model.matrix(~ condition, data = colData(pe))
+
+all(all(y <= n), identical(rownames(y), rownames(se)), nrow(X) == ncol(y))
+
+```
+
+### Reproducing msqrobGlm with fit_baseline() + harness
+
+```{r}
+#First we establish the contrasts matrix (one column per contrast)
+L <- makeContrast(
+  c("conditione = 0",
+    "conditionc - conditionb = 0",
+    "conditione - (conditionb + conditionc + conditiond)/3 = 0"),
+  parameterNames = colnames(X)
+)
+colnames(L)
+```
+
+```{r}
+#Now we use msqrobGlm() to then compare with our results. Using only first contrast
+mods <- suppressWarnings(msqrobGlm(
+  y          = y,  
+  npep       = n,
+  formula    = ~ condition,
+  data       = colData(pe),
+  priorCount = 0.1,
+  binomialBound = TRUE
+))
+length(mods); class(mods[[1]])
+
+names(mods) = rownames(y)
+
+as_fit <- function(m) list(
+  coef       = m@params$coefficients,
+  vcov       = m@params$vcovUnscaled,
+  dispersion = m@params$sigma^2,
+  df         = m@params$df.residual
+)
+
+fits_ref <- lapply(mods, as_fit) #This allow us to input the msqrobGlm() results to the test_contrast() function.
+names(fits_ref) = rownames(y)
+res_ref_harness = test_contrast(fits_ref, L[,1], bound = TRUE)
+```
+
+```{r}
+#Show results of test_contrast
+
+head(res_ref_harness)
+```
+
+```{r}
+#Now we use our fit_baseline() function:
+# lapply is used because fit_baseline() only inputs ONE protein, and with lappy we can input all the proteins.
+fits_baseline <- lapply(seq_len(nrow(y)), function(i)
+  fit_baseline(y[i, ], n[i], X, priorCount = 0.1))
+names(fits_baseline) <- rownames(y)
+
+res_baseline_harness <- test_contrast(fits_baseline, L[,1], bound = TRUE)
+
+head(res_baseline_harness)
+```
+
+Now we compare both results:
+
+```{r}
+all.equal(res_ref_harness, res_baseline_harness, tolerance = 1e-10)
+```
+
+### Reproduction of prior Counts table
+
+Following the same structure of the original table, we will analyze different prior Counts of a protein with these conditions:
+
+3 vs 3 samples (2 conditions, each 3 replicates)
+
+n = 10; total peptides detected for this protein.
+
+condition A: 0/10 peptides
+
+condition B: 10/10 peptides.
+
+```{r}
+#Creation of the data of this imaginary protein
+n1 = 10
+y1 = rep(c(0,n1), each = 3)
+condition <- factor(rep(c("A", "B"), each = 3))
+X1 <- model.matrix(~ condition)
+colnames(X1)
+```
+
+```{r}
+priorCounts_list = c(0.01,0.1,0.5)
+#Initialize the dataframe
+priorCounts_Table <- data.frame(priorCount = priorCounts_list,
+                      logOR = NA_real_, SE = NA_real_, z = NA_real_)
+#Create the contrast.
+L1 = makeContrast(
+  "conditionB = 0",
+  parameterNames = colnames(X1)
+)[, 1]
+# [, 1] to keep only 1 column, as makeContrast creates a matrix but we only want one contrast.
+
+#Loop that will test along all priorCounts in the list
+for (i in seq_along(priorCounts_list)) {
+  #For each priorCount:
+  # Fit the model with priorCount
+  f   <- fit_baseline(y1, n1, X1, priorCount = priorCounts_list[i])
+  #Calculate the log odds ratio and SE
+  est <- sum(L1 * f$coef)                       # log odds ratio
+  se  <- sqrt(drop(t(L1) %*% f$vcov %*% L1))    # SE 
+  # Append results to the dataframe
+  priorCounts_Table[i, c("logOR", "SE", "z")] <- c(est, se, est / se)
+}
+
+print(priorCounts_Table, digits = 3)
+```
+
+Extra comprobation, test with n = 1 and n= 30.
+
+```{r}
+n2 = 1
+y2 = rep(c(0,n2), each = 3)
+priorCounts_Table2 <- data.frame(priorCount = priorCounts_list,
+                                logOR = NA_real_, SE = NA_real_, z = NA_real_)
+
+for (i in seq_along(priorCounts_list)) {
+  #For each priorCount:
+  # Fit the model with priorCount
+  f   <- fit_baseline(y2, n2, X1, priorCount = priorCounts_list[i])
+  #Calculate the log odds ratio and SE
+  est <- sum(L1 * f$coef)                       # log odds ratio
+  se  <- sqrt(drop(t(L1) %*% f$vcov %*% L1))    # SE 
+  # Append results to the dataframe
+  priorCounts_Table2[i, c("logOR", "SE", "z")] <- c(est, se, est / se)
+}
+
+print(priorCounts_Table2, digits = 3)
+
+```
+
+```{r}
+n3 = 30
+y3 = rep(c(0,30), each = 3)
+priorCounts_Table3 <- data.frame(priorCount = priorCounts_list,
+                                 logOR = NA_real_, SE = NA_real_, z = NA_real_)
+
+for (i in seq_along(priorCounts_list)) {
+  #For each priorCount:
+  # Fit the model with priorCount
+  f   <- fit_baseline(y3, n3, X1, priorCount = priorCounts_list[i])
+  #Calculate the log odds ratio and SE
+  est <- sum(L1 * f$coef)                       # log odds ratio
+  se  <- sqrt(drop(t(L1) %*% f$vcov %*% L1))    # SE 
+  # Append results to the dataframe
+  priorCounts_Table3[i, c("logOR", "SE", "z")] <- c(est, se, est / se)
+}
+
+print(priorCounts_Table3, digits = 3)
+```
+
+Same results as expected, "The same separation pattern also gives very different evidence depending on 𝑛 (z = 1.78 for 𝑛 = 1, 4.41 for 𝑛 = 30)" (extracted from Statistical Genomics Project instructions)
+
+## Simulator
+
+### Reproducing underdispersion and overdispersion using simulate_dataset
+
+Brief summary of input parameters of simulate_dataset() function:
+
++-----------+----------------------------------------------------------------------------------------------------+--------------------------------------------------------------+
+| Parameter | Description                                                                                        | Possible values                                              |
++===========+====================================================================================================+==============================================================+
+| nProt     | number of proteins to simulate                                                                     | \>= 1                                                        |
++-----------+----------------------------------------------------------------------------------------------------+--------------------------------------------------------------+
+| nPerGroup | number of samples per Group = replicates of each condition                                         | \>= 2 (only 1 sample is not enough for statistical analysis) |
+|           |                                                                                                    |                                                              |
+|           |                                                                                                    | Ex: 3, 5, 10                                                 |
++-----------+----------------------------------------------------------------------------------------------------+--------------------------------------------------------------+
+| npep      | VECTOR containing the number of peptides for each protein (length of the vector should be = nProt) | For each element could be:                                   |
+|           |                                                                                                    |                                                              |
+|           |                                                                                                    | \>= 1 (with 0 protein would not be in the dataset);          |
+|           |                                                                                                    |                                                              |
+|           |                                                                                                    | Ex: 1, 2, 5, 10, 30...                                       |
++-----------+----------------------------------------------------------------------------------------------------+--------------------------------------------------------------+
+|           |                                                                                                    |                                                              |
++-----------+----------------------------------------------------------------------------------------------------+--------------------------------------------------------------+
+|           |                                                                                                    |                                                              |
++-----------+----------------------------------------------------------------------------------------------------+--------------------------------------------------------------+
+|           |                                                                                                    |                                                              |
++-----------+----------------------------------------------------------------------------------------------------+--------------------------------------------------------------+
+|           |                                                                                                    |                                                              |
++-----------+----------------------------------------------------------------------------------------------------+--------------------------------------------------------------+
+
+: Parameters used by simulate_dataset() function (input)
