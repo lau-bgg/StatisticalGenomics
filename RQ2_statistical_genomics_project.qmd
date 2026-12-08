@@ -4,27 +4,6 @@ format: html
 editor: visual
 ---
 
-## Quarto
-
-Quarto enables you to weave together content and executable code into a finished document. To learn more about Quarto see <https://quarto.org>.
-
-## Running Code
-
-When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
-
-```{r}
-1 + 1
-```
-
-You can add options to executable code like thisins
-
-```{r}
-#| echo: false
-2 * 2
-```
-
-The `echo: false` option disables the printing of code (only output is displayed).
-
 ## Install packages
 
 Load the required packages.
@@ -42,6 +21,21 @@ library("lme4")
 ## Initial functions
 
 Load the predefined functions.
+
+```{r}
+# Simulated dataset 
+simulate_dataset <- function(nProt, nPerGroup, npep, alpha, beta,
+sdPep, sdSample) {
+  x <- rep(0:1, each = nPerGroup)
+  u <- rnorm(length(x), 0, sdSample) # shared by all proteins
+  y <- t(sapply(seq_len(nProt), function(i) {
+    b <- rnorm(npep[i], 0, sdPep)
+    eta <- outer(alpha[i] + b, beta[i] * x + u, "+")
+    colSums(matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i]))
+  }))
+  list(y = y, n = npep, x = x, truth = beta != 0)
+}
+```
 
 ```{r}
 ## y: counts per sample, n: number of peptides, X: design matrix
@@ -80,18 +74,23 @@ test_contrast <- function(fits, L, bound = TRUE) {
 }
 ```
 
-```{r}
-# Simulated dataset 
-simulate_dataset <- function(nProt, nPerGroup, npep, alpha, beta,
-sdPep, sdSample) {
-  x <- rep(0:1, each = nPerGroup)
-  u <- rnorm(length(x), 0, sdSample) # shared by all proteins
-  y <- t(sapply(seq_len(nProt), function(i) {
-    b <- rnorm(npep[i], 0, sdPep)
-    eta <- outer(alpha[i] + b, beta[i] * x + u, "+")
-    colSums(matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i]))
-  }))
-  list(y = y, n = npep, x = x, truth = beta != 0)
-}
-```
 
+## Test dataset
+
+I am going to use a test dataset until we have the real parameters for the simulation.
+
+```{r}
+set.seed(49)
+nProt <- 200
+npep  <- sample(c(1, 2, 5, 10, 30), nProt, replace = TRUE)
+alpha <- rnorm(nProt, 0, 1.5)
+beta  <- c(rep(0, 150), rep(2, 50))     # 150 null, 50 with effect
+
+sim <- simulate_dataset(nProt, nPerGroup = 5, npep = npep,
+                        alpha = alpha, beta = beta,
+                        sdPep = 1, sdSample = 0.5)
+
+X    <- model.matrix(~ factor(sim$x))
+fits <- lapply(1:nProt, function(i) fit_baseline(sim$y[i, ], sim$n[i], X))
+res  <- test_contrast(fits, L = c(0, 1))
+```
