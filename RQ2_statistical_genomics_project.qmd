@@ -114,7 +114,8 @@ fit_ext <- function(y, n, X, priorCount = 0.1) {
     vcov = solve(crossprod(X * sqrt(W))),
     dispersion = f$deviance / f$df.residual, # deviance-based               
     disp_pearson = sum(f$residuals^2 * W) / f$df.residual,  # Pearson based
-    df = f$df.residual
+    df = f$df.residual,
+    separated = f$deviance < 1e-4
   )
 }
 ```
@@ -144,3 +145,41 @@ head(df_disp, 20)
 # Correlation
 cor(disp_dev, disp_pear)
 ```
+
+## New extended test_contrast function
+
+```{r}
+test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_sep = FALSE) {
+  disp_type <- if (disp == "deviance") "dispersion" else if (disp == "pearson") "disp_pearson"
+  disp <- sapply(fits, `[[`, disp_type)
+  df <- sapply(fits, `[[`, "df")
+  ok <- is.finite(disp) & df > 0
+  if (exclude_sep) {
+    separated <- sapply(fits, `[[`, "separated")
+    ok_prior <- ok & !separated
+    sq <- limma::squeezeVar(disp[ok_prior], df[ok_prior], legacy = FALSE)
+  } else {
+    sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
+  }
+  vpost <- dfpost <- rep(NA_real_, length(fits))
+  if (is.infinite(sq$df.prior)) {
+    vpost[ok] <- sq$var.prior
+  } else {
+    vpost[ok] <- (sq$df.prior * sq$var.prior + df[ok] * disp_vec[ok]) /
+                 (sq$df.prior + df[ok])
+  }
+  dfpost[ok] <- sq$df.prior + df[ok]
+  if (bound) {
+    hit <- which(vpost < 1)
+    vpost[hit] <- 1; dfpost[hit] <- Inf
+  }
+  est <- sapply(fits, function(f) sum(L * f$coef))
+  se <- sqrt(sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))) * sqrt(vpost)
+  t <- est / se
+  data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
+}
+```
+
+
+
+
