@@ -49,84 +49,6 @@ library("scater")
 library("ggcorrplot")
 ```
 
-## Data
-
-```{r}
-peptideFile <- "https://github.com/statOmics/msqrob2data/raw/refs/heads/main/dda/cptacAvsB_lab3/peptides.txt"
-peptides <- data.table::fread(peptideFile, 
-                              check.names = TRUE, 
-                              integer64 = "double")
-head(peptides)
-```
-
-```{r}
-quantCols <- grep("Intensity[.]", names(peptides), value = TRUE)
-peptides <- peptides |> 
-  mutate(species = grepl(pattern = "UPS",Proteins) |> 
-           as.factor() |>
-           recode("TRUE"="ups","FALSE" = "yeast"))
-```
-
-```{r}
-(annot <- data.frame(quantCols = quantCols) |> #1.
-    mutate(sampleId = gsub("Intensity[.]6","", quantCols), #2. 
-           condition = substr(sampleId,1,1), #3.
-           rep = substr(sampleId, 3, 3)) #4.
-)
-```
-
-```{r}
-(qf <- readQFeatures(assayData = peptides, 
-                     colData = annot,
-                     name = "peptides",
-                     fnames = "Sequence")
-)
-```
-
-```{r}
-qf <- zeroIsNA(qf, "peptides") # convert 0 to NA
-qf <- logTransform(qf, base = 2, i = "peptides", name = "peptides_log")
-qf <- filterFeatures(
-  qf, ~ Proteins != "" & ## Remove failed protein inference
-    !grepl(";", Proteins)) ## Remove protein groups
-qf <- filterFeatures(qf, ~ Reverse != "+" & ## Remove decoys
-                       Potential.contaminant != "+") ## Remove contaminants
-nNaRes <- nNA(qf, "peptides")
-range(nNaRes$nNAcols$pNA)
-nObs <- 3
-n <- ncol(qf[["peptides_log"]])
-(qf <- filterNA(qf, i = "peptides_log", pNA = (n - nObs) / n))
-
-
-qf <- sweep( #Subtract log2 norm factor column-by-column (MARGIN = 2)
-  qf,
-  MARGIN = 2,
-  STATS = nfLogMedianOfRatios(qf,"peptides_log"),
-  i = "peptides_log",
-  name = "peptides_norm"
-)
-
-qf <- aggregateFeatures(qf,
-                        i = "peptides_norm", 
-                        fcol = "Proteins", 
-                        na.rm = TRUE,
-                        name = "proteins"
-)
-# 2. Extraer la matriz de valores cuantitativos agregados
-assay(qf[["proteins"]])
-
-# 3. Extraer la matriz que indica cuántos péptidos se sumaron por proteína y muestra
-y <- aggcounts(qf[["proteins"]])
-# cnt <- qf[["proteinCounts"]]
-# 
-# y <- assay(cnt)                    # proteínas x muestras: péptidos detectados
-n <- rowData(qf[["proteins"]])$.n               # péptidos por proteína
-names(n) <- rownames(cnt)
-
-# x <- as.numeric(colData(qf)$condition == "6B")   # ajusta el nombre y el nivel
-# head(qf[['proteins']])
-```
-
 ## Functions that I will need
 
 ```{r}
@@ -149,7 +71,7 @@ test_contrast <- function(fits, L, bound = TRUE) {
 }
 ```
 
-## Firth function
+## Fitting functions
 
 "El prior de Jeffreys penaliza las estimaciones extremas, proporcionalmente a la raíz del determinante de la información de Fisher, y garantiza β finitos. Los coeficientes se estiman en la escala logit, así que el efecto entre condiciones es un log odds ratio."
 
@@ -198,18 +120,6 @@ fit_firth <- function(y, n, X) {
 }
 
 
-```
-
-### Aplicar firth a los datos
-
-```{r}
-# Aplica fit_firth() a cada proteína de la simulación, una por una, y guarda los resultados en una lista.
-X <- model.matrix(~ annot$condition)
-fits <- list()
-for (i in seq_len(nrow(sim$y))) {
-  fits[[i]] <- fit_firth(sim$y[i, ], sim$n[i], X)
-}
-res <- test_contrast(fits, L = c(0, 1))
 ```
 
 ## LRT function
@@ -277,51 +187,123 @@ test_lrt <- function(LR, fits, bound = TRUE) {
 }
 ```
 
-### Ejemplo uso de test_lrt()
+## Métricas
+
+## Data
 
 ```{r}
-LR <- sapply(seq_len(nrow(sim$y)), function(i)
-  lr_firth(sim$y[i, ], sim$n[i], sim$x)) # poner lr_firth o lr_lm
-
-res_lrt <- test_lrt(LR, fits)   # fits obtenido con fit_firth
+peptideFile <- "https://github.com/statOmics/msqrob2data/raw/refs/heads/main/dda/cptacAvsB_lab3/peptides.txt" peptides <- data.table::fread(peptideFile,                                check.names = TRUE,                                integer64 = "double") head(peptides)
 ```
 
-### PRobar con diferentes tipos de datos hand made
+```{r}
+quantCols <- grep("Intensity[.]", names(peptides), value = TRUE) peptides <- peptides |>    mutate(species = grepl(pattern = "UPS",Proteins) |>             as.factor() |>            recode("TRUE"="ups","FALSE" = "yeast"))
+```
 
-- separated
+```{r}
+(annot <- data.frame(quantCols = quantCols) |> #1.     mutate(sampleId = gsub("Intensity[.]6","", quantCols), #2.             condition = substr(sampleId,1,1), #3.            rep = substr(sampleId, 3, 3)) #4. )
+```
 
-- quasi separated
+```{r}
+(qf <- readQFeatures(assayData = peptides,                       colData = annot,                      name = "peptides",                      fnames = "Sequence") )
+```
 
-- non-separated
+```{r}
+qf <- zeroIsNA(qf, "peptides") # convert 0 to NA 
+qf <- logTransform(qf, base = 2, i = "peptides", name = "peptides_log") 
+qf <- filterFeatures(   qf, ~ Proteins != "" & ## Remove failed protein inference     
+                          !grepl(";", Proteins)) ## Remove protein groups 
+qf <- filterFeatures(qf, ~ Reverse != "+" & ## Remove decoys                        
+                       Potential.contaminant != "+") ## Remove contaminants 
+nNaRes <- nNA(qf, "peptides") 
+range(nNaRes$nNAcols$pNA) 
+nObs <- 3 
+n <- ncol(qf[["peptides_log"]]) 
+(qf <- filterNA(qf, i = "peptides_log", pNA = (n - nObs) / n))   
+qf <- sweep( 
+  #Subtract log2 norm factor column-by-column (MARGIN = 2)   
+  qf,   
+  MARGIN = 2,   
+  STATS = nfLogMedianOfRatios(qf,"peptides_log"),   
+  i = "peptides_log",   
+  name = "peptides_norm" ) 
 
-  ```{r}
-  x <- rep(0:1, each = 3)
-  X <- model.matrix(~ x)
-  n <- 10
+  
+qf <- aggregateFeatures(qf,
+                          i = "peptides_norm",                          
+                          fcol = "Proteins",                          
+                          na.rm = TRUE,                         
+                          name = "proteins" ) 
+# 2. Extraer la matriz de valores cuantitativos agregados 
+assay(qf[["proteins"]])  
+# 3. Extraer la matriz que indica cuántos péptidos se sumaron por proteína y muestra 
+y <- aggcounts(qf[["proteins"]]) 
+# cnt <- qf[["proteinCounts"]] #  
+# y <- assay(cnt)                    # proteínas x muestras: péptidos detectados 
+n <- rowData(qf[["proteins"]])$.n               # péptidos por proteína 
+names(n) <- rownames(qf[["proteins"]])  
+X <- model.matrix(~ condition, data = annot)  
+all(all(y <= n), identical(rownames(y), rownames(qf[["proteins"]])), nrow(X) == ncol(y)) 
+```
 
-  cases <- list(
-    completa = c(0, 0, 0, 10, 10, 10),
-    cuasi    = c(0, 0, 0,  4,  5,  6),
-    sin_sep  = c(2, 3, 1,  7,  8,  9)
+## 
+
+```{r}
+results <- lapply(seq_len(nrow(y)), function(i) {
+  fit_firth(
+    y = y[i, ],
+    n = n[i],
+    X = X
   )
+})
+```
 
-  check <- function(y) {
-    ml <- suppressWarnings(glm(cbind(y, n - y) ~ x, family = binomial()))
-    b  <- fit_baseline(y, n, X)
-    f  <- fit_firth(y, n, X)
-    est <- c(b$coef[2], f$coef[2])
-    se  <- sqrt(c(b$vcov[2, 2], f$vcov[2, 2]))
-    data.frame(
-      method     = c("ML", "baseline", "firth"),
-      beta       = c(coef(ml)[2], est),
-      se         = c(sqrt(vcov(ml)[2, 2]), se),
-      p_wald     = c(summary(ml)$coefficients[2, 4], 2 * pnorm(-abs(est / se))),
-      dispersion = c(ml$deviance / ml$df.residual, b$dispersion, f$dispersion)
-    )
-  }
+```{r}
+results[[1]]$coef
+results[[1]]$vcov
+results[[1]]$dispersion
+results[[1]]$df
+```
 
-  lapply(cases, check)
-  sapply(cases, function(y) pchisq(lr_firth(y, n, x), 1, lower.tail = FALSE))
-  ```
+try with fit_baseline
 
-## Métricas
+```{r}
+results_baseline <- lapply(seq_len(nrow(y)), function(i) {
+  fit_baseline(
+    y = as.numeric(y[i, ]),
+    n = n[i],
+    X = X
+  )
+})
+
+names(results_baseline) <- rownames(y)
+```
+
+```{r}
+coef_baseline <- do.call(
+  rbind,
+  lapply(results_baseline, function(x) x$coef)
+)
+
+rownames(coef_baseline) <- rownames(y)
+head(coef_baseline)
+
+```
+
+```{r}
+vcov_baseline <- lapply(
+  results_baseline,
+  function(x) x$vcov
+)
+dispersion_baseline <- sapply(
+  results_baseline,
+  function(x) x$dispersion
+)
+
+df_baseline <- sapply(
+  results_baseline,
+  function(x) x$df
+)
+head(vcov_baseline)
+head(dispersion_baseline)
+head(df_baseline)
+```
