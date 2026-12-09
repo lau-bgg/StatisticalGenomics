@@ -271,4 +271,126 @@ res_eff  <- test_contrast_ext(fits_eff, L = c(0, 1, 0))
 ```
 
 
+# Comparison of the different fitters (5 cases)
+
+Simulate dataset.
+
+```{r}
+n_prot      <- 2000
+n_per_group <- 5
+n_pep       <- rep(c(1, 2, 5, 10, 30), length.out = n_prot)
+alpha       <- runif(n_prot, -2.5, 2.5)
+
+# 70% null, 15% moderate, 15% on/off
+effect <- sample(c("null", "moderate", "on_off"), n_prot, replace = TRUE, prob = c(0.7, 0.15, 0.15))
+beta   <- ifelse(effect == "null", 0, ifelse(effect == "moderate", 1.5, 6.0))
+
+sim <- simulate_dataset_eff(
+  nProt = n_prot, nPerGroup = n_per_group, npep = n_pep,
+  alpha = alpha, beta = beta, sdPep = 1.0, sdSample = 0.5
+)
+
+# Sparsity groups based on baseline detection (alpha)
+sparsity <- cut(plogis(alpha), breaks = c(0, 0.25, 0.75, 1),
+                labels = c("High", "Medium", "Low"), include.lowest = TRUE)
+```
+
+Fit the models.
+
+```{r}
+X <- model.matrix(~ sim$x)
+
+# Baseline fits 
+fits_base <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X))
+
+# CDR covariate
+cdr   <- colSums(sim$y) / sum(sim$n)
+X_cdr <- cbind(X, cdr = cdr)
+fits_cdr <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X_cdr))
+
+# Effective trials
+fits_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$n_eff[i], X))
+
+# Extra: effective trials and CDR covariate
+fits_cdr_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$n_eff[i], X_cdr))
+```
+
+Run contrasts.
+
+```{r}
+res_list <- list(
+  res_Baseline = test_contrast_ext(fits_base, L = c(0, 1), disp = "deviance", bound = TRUE,  exclude_sep = FALSE),
+  res_PearsonUnb = test_contrast_ext(fits_base, L = c(0, 1), disp = "pearson", bound = FALSE, exclude_sep = TRUE),
+  res_PearsonBnd = test_contrast_ext(fits_base, L = c(0, 1), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
+  res_CDR = test_contrast_ext(fits_cdr, L = c(0, 1, 0), disp = "pearson", bound = TRUE,  exclude_sep = TRUE),
+  res_EffTrials = test_contrast_ext(fits_eff, L = c(0, 1), disp = "pearson", bound = TRUE,  exclude_sep = TRUE),
+  res_EffTrialsCDR = test_contrast_ext(fits_cdr_eff, L = c(0, 1, 0), disp = "pearson", bound = TRUE, exclude_sep = TRUE)
+)
+```
+
+Global Type I Error and bound fraction.
+
+```{r}
+is_null <- effect == "null"
+
+null_summary <- do.call(rbind, lapply(names(res_list), function(m) {
+  res <- res_list[[m]]
+  p <- res$p[is_null]
+  data.frame(
+    Method = m,
+    Type1_05 = mean(p < 0.05, na.rm = TRUE),
+    Type1_01 = mean(p < 0.01, na.rm = TRUE),
+    Frac_Bound = mean(is.infinite(res$df) & !is.na(res$p)),
+    Frac_NA = mean(is.na(res$p))
+  )
+}))
+
+knitr::kable(null_summary, digits = 3, row.names = FALSE)
+```
+
+Null P-value Histograms.
+
+```{r}
+par(mfrow = c(2, 3))
+for (m in names(res_list)) {
+  hist(res_list[[m]]$p[is_null], breaks = 20, freq = FALSE,
+       main = m, xlab = "p-value (null)")
+  abline(h = 1, col = "red", lty = 2)
+}
+```
+
+Stratified Type I Error (by n and sparsity).
+
+```{r}
+type1_strat <- do.call(rbind, lapply(names(res_list), function(m) {
+  df <- data.frame(p = res_list[[m]]$p[is_null], n = n_pep[is_null], sparsity = sparsity[is_null])
+  out <- aggregate(p ~ n + sparsity, data = df, FUN = function(x) mean(x < 0.05, na.rm = TRUE))
+  names(out)[names(out) == "p"] <- "type1_05"
+  out$Method <- m
+  out
+}))
+
+# Example view for single-peptide proteins (n = 1)
+knitr::kable(subset(type1_strat, n == 1), digits = 3, row.names = FALSE)
+```
+
+Power and FDP.
+
+```{r}
+power_summary <- do.call(rbind, lapply(names(res_list), function(m) {
+  p   <- res_list[[m]]$p
+  fdr <- p.adjust(p, method = "BH")
+  fdp <- mean(is_null[which(fdr < 0.05)])
+
+  df <- data.frame(p = p[!is_null], fdr = fdr[!is_null], effect = effect[!is_null],
+                   n = n_pep[!is_null], sparsity = sparsity[!is_null])
+  out <- aggregate(cbind(Power_p05 = p < 0.05, Power_FDR05 = fdr < 0.05) ~ effect + n + sparsity, data = df, FUN = mean, na.rm = TRUE)
+  out$FDP_at_05 <- fdp
+  out$Method    <- m
+  out
+}))
+
+# Example view for moderate effects
+knitr::kable(head(subset(power_summary, effect == "moderate"), 15), digits = 3, row.names = FALSE)
+```
 
