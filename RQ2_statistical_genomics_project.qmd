@@ -153,11 +153,11 @@ cor(disp_dev, disp_pear)
 ```{r}
 test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_sep = FALSE) {
   disp_type <- if (disp == "deviance") "dispersion" else if (disp == "pearson") "disp_pearson"
-  disp <- sapply(fits, `[[`, disp_type)
-  df <- sapply(fits, `[[`, "df")
+  disp <- vapply(fits, function(f) if (is.null(f)) NA_real_ else f[[disp_type]], numeric(1))
+  df   <- vapply(fits, function(f) if (is.null(f)) 0         else f[["df"]],      numeric(1))
   ok <- is.finite(disp) & df > 0
   if (exclude_sep) {
-    separated <- sapply(fits, `[[`, "separated")
+    separated <- vapply(fits, function(f) isTRUE(f$separated), logical(1))
     ok_prior <- ok & !separated
     sq <- limma::squeezeVar(disp[ok_prior], df[ok_prior], legacy = FALSE)
   } else {
@@ -176,7 +176,7 @@ test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_
     vpost[hit] <- 1; dfpost[hit] <- Inf
   }
   est <- sapply(fits, function(f) sum(L * f$coef))
-  se <- sqrt(sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))) * sqrt(vpost)
+  se <- sqrt(vapply(fits, function(f) if (is.null(f$vcov)) NA_real_ else as.numeric(t(L) %*% f$vcov %*% L), numeric(1))) * sqrt(vpost)
   t <- est / se
   data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
 }
@@ -526,10 +526,91 @@ for (i in seq_along(prots)) {
 is_spike_sp <- grepl("UPS", prots)
 ```
 
+## Spike-in evaluation of the 5 fitting alternatives
 
+Design matrix.
 
+```{r}
+grp_sp   <- factor(annot$condition, levels = c("2", "4"))
+X_sp     <- model.matrix(~ grp_sp)
+cdr_sp   <- colSums(y_sp) / sum(n_sp)
+X_sp_cdr <- cbind(X_sp, cdr = cdr_sp)
+```
 
+GLM fitting.
 
+```{r}
+fits_sp_base <- lapply(seq_len(n_prot_sp), function(i) {
+  fit_ext(y_sp[i, ], n_sp[i], X_sp)
+})
+
+fits_sp_cdr <- lapply(seq_len(n_prot_sp), function(i) {
+  fit_ext(y_sp[i, ], n_sp[i], X_sp_cdr)
+})
+
+fits_sp_eff <- lapply(seq_len(n_prot_sp), function(i) {
+  if (n_eff_sp[i] == 0) return(NULL)
+  fit_ext(y_eff_sp[i, ], n_eff_sp[i], X_sp)
+})
+
+fits_sp_eff_cdr <- lapply(seq_len(n_prot_sp), function(i) {
+  if (n_eff_sp[i] == 0) return(NULL)
+  fit_ext(y_eff_sp[i, ], n_eff_sp[i], X_sp_cdr)
+})
+```
+
+Contrasts.
+
+```{r}
+res_sp_list <- list(
+  res_sp_Baseline = test_contrast_ext(fits_sp_base, L = c(0, 1), disp = "deviance", bound = TRUE, exclude_sep = FALSE),
+  res_sp_PearsonUnb = test_contrast_ext(fits_sp_base, L = c(0, 1), disp = "pearson", bound = FALSE, exclude_sep = TRUE),
+  res_sp_PearsonBnd = test_contrast_ext(fits_sp_base, L = c(0, 1), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
+  res_sp_CDR = test_contrast_ext(fits_sp_cdr, L = c(0, 1, 0), disp = "pearson", bound = TRUE,  exclude_sep = TRUE),
+  res_sp_EffTrials = test_contrast_ext(fits_sp_eff, L = c(0, 1), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
+  res_sp_Eff_CDR = test_contrast_ext(fits_sp_eff_cdr, L = c(0, 1, 0), disp = "pearson", bound = TRUE, exclude_sep = TRUE)
+)
+```
+
+Comparative table.
+
+```{r}
+sp_summary <- do.call(rbind, lapply(names(res_sp_list), function(m) {
+  res <- res_sp_list[[m]]
+  p <- res$p
+  fdr <- p.adjust(p, method = "BH")
+  sig <- which(fdr < 0.05)
+
+  data.frame(
+    Method = m,
+    Sens_FDR05 = mean(fdr[is_spike_sp] < 0.05, na.rm = TRUE),
+    FP_Bg_p05 = mean(p[!is_spike_sp] < 0.05, na.rm = TRUE),
+    FDP_FDR05 = if (length(sig) > 0) mean(!is_spike_sp[sig]) else 0,
+    Frac_Bound = mean(is.infinite(res$df) & !is.na(p)),
+    Frac_NA = mean(is.na(p))
+  )
+}))
+
+knitr::kable(sp_summary, digits = 3, row.names = FALSE)
+```
+
+P-value histograms.
+
+```{r}
+par(mfrow = c(2, 3))
+for (m in names(res_sp_list)) {
+  p_bg <- res_sp_list[[m]]$p[!is_spike_sp]
+  hist(
+    p_bg,
+    breaks = 20,
+    xlim   = c(0, 1),
+    main   = m,
+    xlab   = "p-value (Yeast background)",
+    col    = "steelblue",
+    border = "white"
+  )
+}
+```
 
 
 
