@@ -165,7 +165,7 @@ test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_
   if (is.infinite(sq$df.prior)) {
     vpost[ok] <- sq$var.prior
   } else {
-    vpost[ok] <- (sq$df.prior * sq$var.prior + df[ok] * disp_vec[ok]) /
+    vpost[ok] <- (sq$df.prior * sq$var.prior + df[ok] * disp[ok]) /
                  (sq$df.prior + df[ok])
   }
   dfpost[ok] <- sq$df.prior + df[ok]
@@ -180,6 +180,17 @@ test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_
 }
 ```
 
+## Overdispersion correction
+
+```{r}
+# Proportion of peptides detected in each sample
+cdr <- colSums(sim$y) / sum(sim$n)
+# New design adding fraction of peptides/sample as covariable
+X2  <- cbind(X, cdr = as.numeric(scale(cdr)))
+# Repeat the GLM fit with the new design
+fits2 <- lapply(1:nProt, function(i) fit_ext(sim$y[i, ], sim$n[i], X2))
+res2  <- test_contrast_ext(fits2, L = c(0, 1, 0))   
+```
 
 
 
