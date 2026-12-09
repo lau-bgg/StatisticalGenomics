@@ -192,5 +192,33 @@ fits2 <- lapply(1:nProt, function(i) fit_ext(sim$y[i, ], sim$n[i], X2))
 res2  <- test_contrast_ext(fits2, L = c(0, 1, 0))   
 ```
 
+Comparison with and without correcting for overdispersion:
 
+```{r}
+fits_overdisp <- lapply(1:nrow(sim$y), function(i) fit_ext(sim$y[i, ], sim$n[i], X))
+fits_no_overdisp <- lapply(1:nrow(sim$y), function(i) fit_ext(sim$y[i, ], sim$n[i], X2))
+```
+
+```{r}
+# Get dispersion values
+sep_overdisp <- sapply(fits_overdisp, `[[`, "separated")
+sep_no_overdisp <- sapply(fits_no_overdisp, `[[`, "separated")
+
+disp_overdisp <- sapply(fits_overdisp, `[[`, "dispersion")[!sep_overdisp]
+disp_no_overdisp <- sapply(fits_no_overdisp, `[[`, "dispersion")[!sep_no_overdisp]
+
+pear_overdisp <- sapply(fits_overdisp, `[[`, "disp_pearson")[!sep_overdisp]
+pear_no_overdisp <- sapply(fits_no_overdisp, `[[`, "disp_pearson")[!sep_no_overdisp]
+```
+
+```{r}
+# Show in a table
+data.frame(
+  Model          = c("Without CDR", "With CDR"),
+  Median_Dev     = c(median(disp_overdisp, na.rm = TRUE), median(disp_no_overdisp, na.rm = TRUE)),
+  Q75_Dev         = c(quantile(disp_overdisp, 0.75, na.rm = TRUE), quantile(disp_no_overdisp, 0.75, na.rm = TRUE)),
+  Median_Pearson = c(median(pear_overdisp, na.rm = TRUE), median(pear_no_overdisp, na.rm = TRUE)),
+  Q75_Pearson     = c(quantile(pear_overdisp, 0.75, na.rm = TRUE), quantile(pear_no_overdisp, 0.75, na.rm = TRUE))
+)
+```
 
