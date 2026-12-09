@@ -222,3 +222,53 @@ data.frame(
 )
 ```
 
+## Invariant peptides correction
+
+We need to know the effective size (neff) and effective counts (yeff) by removing the invariant ones.
+
+```{r}
+# Simulated dataset with invariant peptides correction
+simulate_dataset_eff <- function(nProt, nPerGroup, npep, alpha, beta, sdPep, sdSample) {
+  x <- rep(0:1, each = nPerGroup)
+  nSamples <- length(x)
+  u <- rnorm(nSamples, 0, sdSample) 
+
+  y_eff <- matrix(0L, nrow = nProt, ncol = nSamples)
+  n_eff <- integer(nProt)
+
+  y <- t(sapply(seq_len(nProt), function(i) {
+    b <- rnorm(npep[i], 0, sdPep)
+    eta <- outer(alpha[i] + b, beta[i] * x + u, "+")
+    z <- matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i])
+
+    keep <- rowSums(z) > 0 & rowSums(z) < nSamples
+    n_eff[i] <<- sum(keep)
+    y_eff[i, ] <<- colSums(z[keep, , drop = FALSE])
+
+    colSums(z)
+  }))
+
+  list(y = y, n = npep, y_eff = y_eff, n_eff = n_eff, x = x, truth = beta != 0)
+}
+```
+
+We try it to see the results.
+
+```{r}
+nProt <- 200
+npep  <- sample(c(1, 2, 5, 10, 30), nProt, replace = TRUE)
+alpha <- rnorm(nProt, 0, 1.5)
+beta  <- c(rep(0, 150), rep(2, 50))     # 150 null, 50 with effect
+
+sim_eff <- simulate_dataset_eff(nProt, nPerGroup = 5, npep = npep, alpha = alpha, beta = beta, sdPep = 1, sdSample = 0.5)
+```
+
+We apply the fitting and test correction.
+
+```{r}
+fits_eff <- lapply(1:nProt, function(i) fit_ext(sim_eff$y_eff[i, ], sim_eff$n_eff[i], X2))
+res_eff  <- test_contrast_ext(fits_eff, L = c(0, 1, 0))   
+```
+
+
+
