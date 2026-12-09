@@ -16,6 +16,8 @@ library("arm")
 library("brglm2")
 library("logistf")
 library("lme4")
+library("dplyr")
+library("tidyr")
 ```
 
 ## Initial functions
@@ -393,4 +395,194 @@ power_summary <- do.call(rbind, lapply(names(res_list), function(m) {
 # Example view for moderate effects
 knitr::kable(head(subset(power_summary, effect == "moderate"), 15), digits = 3, row.names = FALSE)
 ```
+
+## Spike-in data
+
+Import spike-in data.
+
+```{r}
+options(timeout = 600)
+precursorFile <- "https://github.com/statOmics/msqrob2data/raw/refs/heads/main/dia/spikeinStaes/spikein24-staesetal2024.parquet"
+```
+
+```{r}
+precursors <- arrow::read_parquet(precursorFile)
+head(precursors)
+```
+
+Filter the data.
+
+```{r}
+precursors <- precursors |> 
+  select(
+         Run, 
+         Precursor.Id, 
+         Modified.Sequence, 
+         Stripped.Sequence, 
+         Precursor.Charge, 
+         Protein.Group, 
+         Protein.Names,
+         Protein.Ids,
+         Genes,
+         Precursor.Quantity,
+         Precursor.Normalised,
+         Normalisation.Factor,
+         Ms1.Area,
+         Ms1.Normalised,
+         PG.MaxLFQ,
+         Q.Value, 
+         Lib.Q.Value,
+         PG.Q.Value,
+         Lib.PG.Q.Value,
+         Proteotypic,
+         Decoy, 
+         RT)
+```
+
+We already know UPS proteins are differentially abundant, yeast proteins are not.
+
+```{r}
+precursors <- precursors |> 
+  mutate(species = grepl(pattern = "UPS",Protein.Group) |> 
+           as.factor() |>
+           recode("TRUE"="ups","FALSE" = "yeast"))
+precursors |> 
+  pull(species) |>
+  table()
+```
+Sample annotation table.
+
+```{r}
+annot <- precursors |> 
+  dplyr::distinct(Run) |> 
+  mutate(runCol=Run) |> 
+  separate(Run, 
+           into = c(paste("label",1:8), "condition","label9","rep")) |>
+  mutate(
+    condition = substr(condition,7,7), 
+    ratio = as.double(condition),
+    rep = ifelse(is.na(rep),1,rep),
+    sampleId = paste(condition,rep, sep = "_")) |> 
+  select(runCol, sampleId, condition,ratio,rep)
+```
+
+Quality filtering.
+
+```{r}
+det <- precursors |>
+  filter(
+    !is.na(Precursor.Quantity),
+    Precursor.Quantity > 0,
+    Q.Value <= 0.01,
+    PG.Q.Value <= 0.01,
+    Lib.Q.Value <= 0.01,
+    Lib.PG.Q.Value <= 0.01,
+    Precursor.Id != "",
+    Decoy == 0
+  ) |>
+  distinct(Protein.Group, Stripped.Sequence, Run)
+```
+
+Initialize the variables we need.
+
+```{r}
+samples <- annot$runCol
+prots   <- sort(unique(det$Protein.Group))
+n_prot_sp <- length(prots)
+n_samp_sp <- length(samples)
+
+y_sp     <- matrix(0L, nrow = n_prot_sp, ncol = n_samp_sp, dimnames = list(prots, samples))
+n_sp     <- integer(n_prot_sp)
+y_eff_sp <- matrix(0L, nrow = n_prot_sp, ncol = n_samp_sp, dimnames = list(prots, samples))
+n_eff_sp <- integer(n_prot_sp)
+
+pep_by_prot <- split(det, det$Protein.Group)
+```
+
+Obtain n, n_eff, y and y_eff.
+
+```{r}
+for (i in seq_along(prots)) {
+  sub_df  <- pep_by_prot[[prots[i]]]
+  peps    <- unique(sub_df$Stripped.Sequence)
+  n_sp[i] <- length(peps)
+
+  mat_pp <- matrix(0L, nrow = length(peps), ncol = n_samp_sp, dimnames = list(peps, samples))
+  idx_r  <- match(sub_df$Stripped.Sequence, peps)
+  idx_c  <- match(sub_df$Run, samples)
+  valid  <- !is.na(idx_c)
+  mat_pp[cbind(idx_r[valid], idx_c[valid])] <- 1L
+
+  y_sp[i, ] <- colSums(mat_pp)
+
+  row_s    <- rowSums(mat_pp)
+  var_rows <- which(row_s > 0 & row_s < n_samp_sp)
+  n_eff_sp[i] <- length(var_rows)
+  if (n_eff_sp[i] > 0) {
+    y_eff_sp[i, ] <- colSums(mat_pp[var_rows, , drop = FALSE])
+  }
+}
+
+is_spike_sp <- grepl("UPS", prots)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
