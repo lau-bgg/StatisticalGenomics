@@ -395,6 +395,104 @@ power_summary <- do.call(rbind, lapply(names(res_list), function(m) {
 # Example view for moderate effects
 knitr::kable(head(subset(power_summary, effect == "moderate"), 15), digits = 3, row.names = FALSE)
 ```
+## PE data
+
+## Recreation of the problem using pe data.
+
+```{r}
+#load pe data.
+data(pe)
+pe
+```
+
+Now we inspect the pe object.
+
+```{r}
+colnames(colData(pe))  
+colData(pe)            
+table(colData(pe)$condition)   
+names(pe)
+```
+
+```{r}
+#Inspect peptide assay
+
+set1 <- pe[["peptide"]]      
+set1
+
+dim(set1)
+colnames(set1)            
+head(rownames(set1))
+```
+
+```{r}
+head(rowData(set1)$Proteins)
+```
+
+```{r}
+m <- assay(set1)
+summary(as.vector(m))
+```
+
+
+```{r}
+#Agregate peptides to proteins:
+
+pe <- aggregateFeatures(
+  pe,
+  i    = "peptide",
+  fcol = "Proteins",
+  name = "proteinCount",
+  fun  = colSums,
+  na.rm = TRUE
+)
+
+# Extract relevant data that will be used by fit_baseline()
+
+se <- pe[["proteinCount"]]
+y <- aggcounts(se)
+n <- rowData(se)$.n
+X <- model.matrix(~ condition, data = colData(pe))
+
+all(all(y <= n), identical(rownames(y), rownames(se)), nrow(X) == ncol(y))
+
+```
+
+We create the variables we need for the analysis.
+
+```{r}
+# Identify the spike-in proteins
+is_spike <- grepl("ECOLI", rownames(y))
+table(is_spike)
+```
+CDR covatiate.
+
+```{r}
+cdr   <- colSums(y) / sum(n)
+X_cdr <- cbind(X, cdr = cdr)
+```
+
+Effective counts
+
+```{r}
+pep_mat  <- assay(pe[["peptide"]])
+pep_prot <- rowData(pe[["peptide"]])$Proteins
+det_pep  <- 1L * !is.na(pep_mat)
+n_det_p  <- rowSums(det_pep)
+var_pep  <- n_det_p > 0 & n_det_p < ncol(det_pep)
+
+y_eff_tmp <- rowsum(det_pep[var_pep, , drop = FALSE], group = pep_prot[var_pep])
+n_eff_tmp <- as.vector(table(pep_prot[var_pep])[rownames(y_eff_tmp)])
+
+y_eff <- matrix(0L, nrow = nrow(y), ncol = ncol(y), dimnames = dimnames(y))
+n_eff <- integer(nrow(y))
+idx_m <- match(rownames(y_eff_tmp), rownames(y))
+y_eff[idx_m, ] <- y_eff_tmp
+n_eff[idx_m]   <- n_eff_tmp
+
+colnames(X)
+```
+
 
 ## Spike-in data
 
