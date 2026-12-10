@@ -97,13 +97,13 @@ fit_baseline <- function(y, n, X, priorCount = 0.1) {
 Firht's fit
 
 ```{r}
-fit_firth <- function(y, n, X) {
+fit_firth <- function(y, n, X, type) {
   f <- brglm2::brglmFit(
     x = X, 
     y = y / n, # proporción de pçetidos en la proteina = cbind(y, n - y)
     weights = rep_len(n, length(y)), # número de peptidos detectados en la proporción
     family = binomial(),
-    control = list(type = "AS_mean")
+    control = list(type = type)
   )
   
   # this is the same but the previous way to do it is more direct since we have the matrix design as an argument of the function
@@ -118,6 +118,7 @@ fit_firth <- function(y, n, X) {
     df = f$df.residual
   )
 }
+
 
 
 ```
@@ -164,6 +165,54 @@ Dos matices:
 
 - **En `test_lrt()` se usa una F**, `F = LR / φpost` con 1 y `dfpost` grados de libertad, para tener en cuenta que φ también se estima. Cuando `dfpost = ∞` y `φpost = 1`, queda exactamente la χ² con 1 grado de libertad. Esta corrección por quasi-verosimilitud aplicada a un LR penalizado es también una aproximación que conviene mencionar en el informe.
 
+## Logistf
+
+paquete que tienen muy en cuenta la penalización pero no tiene nada en cuenta la moderación que hacen las funciones test
+
+```{r}
+
+lr_firth <- function(y, n, x) {
+  
+  # Construir datos agrupados en formato binario
+  d <- data.frame(
+    det = rep(c(1, 0), each = length(y)),
+    x = c(x, x),
+    w = c(y, n - y)
+  )
+  
+  # Eliminar observaciones con peso cero
+  d <- d[d$w > 0, ]
+  
+  tryCatch({
+    
+    # Ajustar modelo completo penalizado
+    fit_full <- logistf::logistf(
+      det ~ x,
+      data = d,
+      weights = w
+    )
+    
+    # Comparación penalizada: modelo completo vs. modelo sin x
+    test <- anova(
+      fit_full,
+      formula = ~ x,
+      method = "nested"
+    )
+    
+    # Devolver estadístico, grados de libertad y p-valor
+    c(
+      LR = test$chisq,
+      df = test$df,
+      pvalue = test$pval
+    )
+    
+  }, error = function(e) {
+    c(LR = NA, df = NA, pvalue = NA)
+  })
+}
+
+```
+
 ## Testear como en test_contrast
 
 `test_contrast()` solo sirve para hacer el wald test. `test_lrt()` está modificado para que haga LRT o LRT penalizado
@@ -188,6 +237,8 @@ test_lrt <- function(LR, fits, bound = TRUE) {
 ```
 
 ## Métricas
+
+# Try functions on data
 
 ## Data
 
@@ -245,26 +296,55 @@ X <- model.matrix(~ condition, data = annot)
 all(all(y <= n), identical(rownames(y), rownames(qf[["proteins"]])), nrow(X) == ncol(y)) 
 ```
 
-## 
+## Combinaciones a probar
+
+- Firth_mean + Wald
+
+- Firth_mean + LRT
+
+- Firth_mean + LRT penalizado
+
+- Firth_Jeff + Wald
+
+- Firth_Jeff + LRT
+
+- Firth_Jeff + LRT penalizado
 
 ```{r}
-results <- lapply(seq_len(nrow(y)), function(i) {
+results_firth_mean <- lapply(seq_len(nrow(y)), function(i) {
   fit_firth(
     y = y[i, ],
     n = n[i],
-    X = X
+    X = X,
+    type = "AS_mean"
+  )
+})
+
+results_firth_jeff <- lapply(seq_len(nrow(y)), function(i) {
+  fit_firth(
+    y = y[i, ],
+    n = n[i],
+    X = X,
+    type = "MPL_Jeffreys"
   )
 })
 ```
 
 ```{r}
-results[[1]]$coef
-results[[1]]$vcov
-results[[1]]$dispersion
-results[[1]]$df
+results_firth_mean[[1]]$coef
+results_firth_mean[[1]]$vcov
+results_firth_mean[[1]]$dispersion
+results_firth_mean[[1]]$df
 ```
 
-try with fit_baseline
+```{r}
+results_firth_jeff[[1]]$coef
+results_firth_jeff[[1]]$vcov
+results_firth_jeff[[1]]$dispersion
+results_firth_jeff[[1]]$df
+```
+
+try with fit_baseline() - this part I think is 1a part
 
 ```{r}
 results_baseline <- lapply(seq_len(nrow(y)), function(i) {
@@ -306,4 +386,144 @@ df_baseline <- sapply(
 head(vcov_baseline)
 head(dispersion_baseline)
 head(df_baseline)
+```
+
+## Test statistics
+
+```{r}
+# LRT clásico
+LR_ml <- sapply(seq_len(nrow(y)), function(i) {
+  lr_ml(
+    y = as.numeric(y[i, ]),
+    n = n[i],
+    x = annot$condition
+  )
+})
+
+# LRT penalizado (Firth)
+LR_pen <- sapply(seq_len(nrow(y)), function(i) {
+  lr_firth(
+    y = as.numeric(y[i, ]),
+    n = n[i],
+    x = annot$condition
+  )
+})
+
+names(LR_ml) <- rownames(y)
+names(LR_pen) <- rownames(y)
+head(LR_ml)
+head(LR_pen)
+
+```
+
+Trying the six combinations
+
+```{r}
+L <- c(0, 1)
+
+# 1. Firth Mean + Wald
+wald_mean <- test_contrast(results_firth_mean, L)
+
+# 2. Firth Mean + LRT
+lrt_mean <- test_lrt(LR_ml, results_firth_mean)
+
+# 3. Firth Mean + LRT penalizado
+lrt_pen_mean <- test_lrt(LR_pen, results_firth_mean)
+
+
+# 4. Firth Jeffreys + Wald
+wald_Jeff <- test_contrast(results_firth_jeff, L)
+
+# 5. Firth Jeffreys + LRT
+lrt_Jeff <- test_lrt(LR_ml, results_firth_jeff)
+
+# 6. Firth Jeffreys + LRT penalizado
+lrt_pen_Jeff <- test_lrt(LR_pen, results_firth_jeff)
+```
+
+## Firth results
+
+```{r}
+comparison <- data.frame(
+  Protein = rownames(y),
+  Wald_mean = wald_mean$p,
+  LRT_mean = lrt_mean$p,
+  LRT_pen_mean = lrt_pen_mean$p,
+  Wald_Jeff = wald_Jeff$p,
+  LRT_Jeff = lrt_Jeff$p,
+  LRT_pen_Jeff = lrt_pen_Jeff$p
+)
+
+head(comparison)
+```
+
+## Métricas - claude
+
+No las he mirado, están hechas para unos datasets artificiales suyos -cambiarlo:
+
+```{r}
+#type I error
+type1 <- function(p, strata, a) {
+  i <- type == "null"
+  tapply(p[i] < a, strata[i], mean, na.rm = TRUE)
+}
+for (a in c(0.05, 0.01)) {
+  print(type1(res$p, sim$n, a))
+  print(type1(res$p, sparsity, a))
+}
+hist(res$p[type == "null"], breaks = 20, main = "p bajo H0")
+
+
+```
+
+```{r}
+
+#sensibilidad y power
+power_fdp <- function(p, effect, a = 0.05) {
+  i <- type %in% c("null", effect)
+  q <- p.adjust(p[i], "BH")
+  sig <- !is.na(q) & q <= a
+  pos <- type[i] == effect
+  c(sens = sum(sig & pos) / sum(pos),
+    FDP  = sum(sig & !pos) / max(1, sum(sig)))
+}
+
+power_fdp(res$p, "moderate")
+power_fdp(res$p, "onoff")
+```
+
+```{r}
+#sesgo y dispersion del log odds ratio
+marg <- function(eta) mean(plogis(eta + qnorm(ppoints(2000), 0, sdPep)))
+true_lor <- sapply(seq_len(G), function(i)
+  qlogis(marg(alpha[i] + beta[i])) - qlogis(marg(alpha[i])))
+
+tot <- function(g) rowSums(sim$y[, sim$x == g, drop = FALSE])
+separated <- tot(0) %in% 0 | tot(1) %in% 0 |
+  tot(0) == sim$n * sum(sim$x == 0) | tot(1) == sim$n * sum(sim$x == 1)
+
+i   <- type == "moderate" & !separated
+err <- res$est[i] - true_lor[i]
+c(sesgo = mean(err), sd = sd(err), RMSE = sqrt(mean(err^2)))
+```
+
+```{r}
+# invarianza al cambiar la referencia?
+X2    <- model.matrix(~ I(1 - sim$x))
+fits2 <- lapply(seq_len(G), function(i) fit_firth(sim$y[i, ], sim$n[i], X2))
+res2  <- test_contrast(fits2, c(0, 1))
+
+max(abs(res$est + res2$est), na.rm = TRUE)  # debería ser ~0
+max(abs(res$p - res2$p), na.rm = TRUE)      # debería ser ~0
+```
+
+```{r}
+#diagnóstico?
+L    <- c(0, 1)
+res0 <- test_contrast(fits, L, bound = FALSE)
+unsc <- sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))
+
+c(en_el_limite = mean(res0$se^2 / unsc < 1, na.rm = TRUE),
+  separadas    = mean(separated),
+  fallidas     = mean(is.na(res$p)))
 ```
