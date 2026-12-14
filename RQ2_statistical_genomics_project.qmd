@@ -563,6 +563,111 @@ n_eff[idx_m]   <- n_eff_tmp
 
 colnames(X)
 ```
+GLM fitting.
+
+```{r}
+n_prot_pe <- nrow(y)
+
+fits_pe_base <- lapply(seq_len(n_prot_pe), function(i) {
+  fit_ext(y[i, ], n[i], X, groups = groups)
+})
+
+fits_pe_cdr <- lapply(seq_len(n_prot_pe), function(i) {
+  fit_ext(y[i, ], n[i], X_cdr, groups = groups)
+})
+
+fits_pe_eff <- lapply(seq_len(n_prot_pe), function(i) {
+  if (n_eff[i] == 0) return(NULL)
+  fit_ext(y_eff[i, ], n_eff[i], X, groups = groups)
+})
+
+fits_pe_eff_cdr <- lapply(seq_len(n_prot_pe), function(i) {
+  if (n_eff[i] == 0) return(NULL)
+  fit_ext(y_eff[i, ], n_eff[i], X_cdr, groups = groups)
+})
+```
+
+Contrasts.
+
+```{r}
+L_pe     <- rep(0, ncol(X))
+L_pe[2]  <- 1
+
+L_pe_cdr <- c(L_pe, 0) 
+
+res_pe_list <- list(
+  res_pe_Baseline   = test_contrast_ext(fits_pe_base,    L = L_pe,     disp = "deviance", bound = TRUE,  exclude_sep = FALSE),
+  res_pe_PearsonUnb = test_contrast_ext(fits_pe_base,    L = L_pe,     disp = "pearson",  bound = FALSE, exclude_sep = TRUE),
+  res_pe_PearsonBnd = test_contrast_ext(fits_pe_base,    L = L_pe,     disp = "pearson",  bound = TRUE,  exclude_sep = TRUE),
+  res_pe_CDR        = test_contrast_ext(fits_pe_cdr,     L = L_pe_cdr, disp = "pearson",  bound = TRUE,  exclude_sep = TRUE),
+  res_pe_EffTrials  = test_contrast_ext(fits_pe_eff,     L = L_pe,     disp = "pearson",  bound = TRUE,  exclude_sep = TRUE),
+  res_pe_Eff_CDR    = test_contrast_ext(fits_pe_eff_cdr, L = L_pe_cdr, disp = "pearson",  bound = TRUE,  exclude_sep = TRUE)
+)
+```
+
+Summary results.
+
+```{r}
+pe_summary <- do.call(rbind, lapply(names(res_pe_list), function(m) {
+  res <- res_pe_list[[m]]
+  p   <- res$p
+  fdr <- p.adjust(p, method = "BH")
+  sig <- which(fdr < 0.05)
+
+  data.frame(
+    Method     = m,
+    Sens_FDR05 = mean(fdr[is_spike] < 0.05, na.rm = TRUE),
+    FP_Bg_p05  = mean(p[!is_spike] < 0.05, na.rm = TRUE),
+    FDP_FDR05  = if (length(sig) > 0) mean(!is_spike[sig]) else 0,
+    Frac_Bound = mean(is.infinite(res$df) & !is.na(p)),
+    Frac_NA    = mean(is.na(p))
+  )
+}))
+
+knitr::kable(pe_summary, digits = 3, row.names = FALSE)
+```
+
+Distinguishing n=1 from n>1.
+
+```{r}
+fits_pe_map <- list(
+  res_pe_Baseline   = fits_pe_base,
+  res_pe_PearsonUnb = fits_pe_base,
+  res_pe_PearsonBnd = fits_pe_base,
+  res_pe_CDR        = fits_pe_cdr,
+  res_pe_EffTrials  = fits_pe_eff,
+  res_pe_Eff_CDR    = fits_pe_eff_cdr
+)
+
+n1_pe_summary <- summarize_by_n1(
+  res_list  = res_pe_list,
+  fits_list = fits_pe_map,
+  n_vec     = n,
+  is_null   = !is_spike
+)
+
+knitr::kable(n1_pe_summary, digits = 3, row.names = FALSE)
+```
+
+P-values histogram.
+
+```{r}
+par(mfrow = c(2, 3))
+for (m in names(res_pe_list)) {
+  p_bg <- res_pe_list[[m]]$p[!is_spike]
+  hist(
+    p_bg,
+    breaks = 20,
+    xlim   = c(0, 1),
+    main   = m,
+    xlab   = "p-value (Human background)",
+    col    = "steelblue",
+    border = "white"
+  )
+}
+```
+
+
 
 
 ## Spike-in data
