@@ -344,6 +344,7 @@ res_list <- list(
 )
 ```
 
+
 Global Type I Error and bound fraction.
 
 ```{r}
@@ -409,6 +410,61 @@ power_summary <- do.call(rbind, lapply(names(res_list), function(m) {
 # Example view for moderate effects
 knitr::kable(head(subset(power_summary, effect == "moderate"), 15), digits = 3, row.names = FALSE)
 ```
+
+Separation of cases n=1 and n>1.
+
+```{r}
+summarize_by_n1 <- function(res_list, fits_list, n_vec, is_null, alpha = 0.05) {
+  strata <- ifelse(n_vec == 1, "n = 1", "n > 1")
+
+  do.call(rbind, lapply(names(res_list), function(m) {
+    res  <- res_list[[m]]
+    fits <- fits_list[[m]]
+    fdr  <- p.adjust(res$p, method = "BH")
+    sep  <- vapply(fits, function(f) isTRUE(f$separated), logical(1))
+    disp_col <- if (grepl("Baseline", m)) "dispersion" else "disp_pearson"
+    disp <- vapply(fits, function(f) if (is.null(f)) NA_real_ else f[[disp_col]], numeric(1))
+
+    do.call(rbind, lapply(c("n = 1", "n > 1"), function(st) {
+      idx      <- which(strata == st)
+      idx_null <- idx[is_null[idx]]
+      idx_alt  <- idx[!is_null[idx]]
+      sig_st   <- idx[which(fdr[idx] < alpha)]
+
+      data.frame(
+        Method    = m,
+        Stratum   = st,
+        N_prot    = length(idx),
+        Frac_Sep  = mean(sep[idx], na.rm = TRUE),
+        Med_Disp  = median(disp[idx], na.rm = TRUE),
+        Frac_Bnd1 = mean(disp[idx] <= 1, na.rm = TRUE),
+        Frac_NA   = mean(is.na(res$p[idx])),
+        Type1_05  = mean(res$p[idx_null] < alpha, na.rm = TRUE),
+        Power_05  = if (length(idx_alt) > 0) mean(res$p[idx_alt] < alpha, na.rm = TRUE) else NA_real_,
+        FDP_FDR05 = if (length(sig_st) > 0) mean(is_null[sig_st]) else 0
+      )
+    }))
+  }))
+}
+```
+
+Now we try it with the simulation data.
+
+```{r}
+fits_sim_map <- list(
+  res_Baseline     = fits_base,
+  res_PearsonUnb   = fits_base,
+  res_PearsonBnd   = fits_base,
+  res_CDR          = fits_cdr,
+  res_EffTrials    = fits_eff,
+  res_EffTrialsCDR = fits_cdr_eff
+)
+
+n1_sim_summary <- summarize_by_n1(res_list, fits_sim_map, n_pep, is_null)
+knitr::kable(n1_sim_summary, digits = 3, row.names = FALSE)
+```
+
+
 ## PE data
 
 ## Recreation of the problem using pe data.
