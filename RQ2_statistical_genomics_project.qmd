@@ -99,14 +99,25 @@ res  <- test_contrast(fits, L = c(0, 1))
 ```{r}
 disp <- sapply(fits, `[[`, "dispersion")
 summary(disp)
-mean(disp < 1, na.rm = TRUE)   # fracción con subdispersión
+mean(disp < 1, na.rm = TRUE)   # fraction with underdispersion
 hist(disp, breaks = 50)
 ```
 
-## New fitter function extended
+## New fitter function extended (including separation correction)
 
 ```{r}
-fit_ext <- function(y, n, X, priorCount = 0.1) {
+detect_separation <- function(y, n, groups) {
+  n_vec <- rep(n, length(y)) 
+  levels  <- unique(groups)
+  if (length(levels) < 2) return(FALSE)
+
+  any(vapply(levels, function(g) {
+    idx <- which(groups == g)
+    length(idx) > 0 && (all(y[idx] == 0) || all(y[idx] == n_vec[idx]))
+  }, logical(1)))
+}
+
+fit_ext <- function(y, n, X, groups, priorCount = 0.1) {
   f <- suppressWarnings(
     glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
   )
@@ -117,7 +128,7 @@ fit_ext <- function(y, n, X, priorCount = 0.1) {
     dispersion = f$deviance / f$df.residual, # deviance-based               
     disp_pearson = sum(f$residuals^2 * W) / f$df.residual,  # Pearson based
     df = f$df.residual,
-    separated = f$deviance < 1e-4
+    separated = detect_separation(y, n, groups)
   )
 }
 ```
@@ -125,7 +136,8 @@ fit_ext <- function(y, n, X, priorCount = 0.1) {
 ## Try with the test dataset
 
 ```{r}
-fits <- lapply(1:nProt, function(i) fit_ext(sim$y[i, ], sim$n[i], X))
+groups <- sim$x
+fits <- lapply(1:nProt, function(i) fit_ext(sim$y[i, ], sim$n[i], X, groups))
 res  <- test_contrast(fits, L = c(0, 1))
 ```
 
@@ -145,7 +157,7 @@ df_disp$diff <- df_disp$pearson - df_disp$deviance
 head(df_disp, 20)
 
 # Correlation
-cor(disp_dev, disp_pear)
+cor(df_disp$deviance, df_disp$pearson)
 ```
 
 ## New extended test_contrast function
@@ -190,15 +202,15 @@ cdr <- colSums(sim$y) / sum(sim$n)
 # New design adding fraction of peptides/sample as covariable
 X2  <- cbind(X, cdr = as.numeric(scale(cdr)))
 # Repeat the GLM fit with the new design
-fits2 <- lapply(1:nProt, function(i) fit_ext(sim$y[i, ], sim$n[i], X2))
+fits2 <- lapply(1:nProt, function(i) fit_ext(sim$y[i, ], sim$n[i], X2, groups))
 res2  <- test_contrast_ext(fits2, L = c(0, 1, 0))   
 ```
 
 Comparison with and without correcting for overdispersion:
 
 ```{r}
-fits_overdisp <- lapply(1:nrow(sim$y), function(i) fit_ext(sim$y[i, ], sim$n[i], X))
-fits_no_overdisp <- lapply(1:nrow(sim$y), function(i) fit_ext(sim$y[i, ], sim$n[i], X2))
+fits_overdisp <- lapply(1:nrow(sim$y), function(i) fit_ext(sim$y[i, ], sim$n[i], X, groups))
+fits_no_overdisp <- lapply(1:nrow(sim$y), function(i) fit_ext(sim$y[i, ], sim$n[i], X2, groups))
 ```
 
 ```{r}
@@ -268,7 +280,8 @@ sim_eff <- simulate_dataset_eff(nProt, nPerGroup = 5, npep = npep, alpha = alpha
 We apply the fitting and test correction.
 
 ```{r}
-fits_eff <- lapply(1:nProt, function(i) fit_ext(sim_eff$y_eff[i, ], sim_eff$n_eff[i], X2))
+groups_eff <- sim_eff$x
+fits_eff <- lapply(1:nProt, function(i) fit_ext(sim_eff$y_eff[i, ], sim_eff$n_eff[i], X2, groups_eff))
 res_eff  <- test_contrast_ext(fits_eff, L = c(0, 1, 0))   
 ```
 
@@ -301,20 +314,21 @@ Fit the models.
 
 ```{r}
 X <- model.matrix(~ sim$x)
+groups <- sim$x
 
 # Baseline fits 
-fits_base <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X))
+fits_base <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X, groups))
 
 # CDR covariate
 cdr   <- colSums(sim$y) / sum(sim$n)
 X_cdr <- cbind(X, cdr = cdr)
-fits_cdr <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X_cdr))
+fits_cdr <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X_cdr, groups))
 
 # Effective trials
-fits_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$n_eff[i], X))
+fits_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$n_eff[i], X, groups))
 
 # Extra: effective trials and CDR covariate
-fits_cdr_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$n_eff[i], X_cdr))
+fits_cdr_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$n_eff[i], X_cdr, groups))
 ```
 
 Run contrasts.
@@ -453,6 +467,7 @@ se <- pe[["proteinCount"]]
 y <- aggcounts(se)
 n <- rowData(se)$.n
 X <- model.matrix(~ condition, data = colData(pe))
+groups <- pe$condition
 
 all(all(y <= n), identical(rownames(y), rownames(se)), nrow(X) == ncol(y))
 
