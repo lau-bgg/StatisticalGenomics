@@ -816,21 +816,21 @@ GLM fitting.
 
 ```{r}
 fits_sp_base <- lapply(seq_len(n_prot_sp), function(i) {
-  fit_ext(y_sp[i, ], n_sp[i], X_sp)
+  fit_ext(y_sp[i, ], n_sp[i], X_sp, grp_sp)
 })
 
 fits_sp_cdr <- lapply(seq_len(n_prot_sp), function(i) {
-  fit_ext(y_sp[i, ], n_sp[i], X_sp_cdr)
+  fit_ext(y_sp[i, ], n_sp[i], X_sp_cdr, grp_sp)
 })
 
 fits_sp_eff <- lapply(seq_len(n_prot_sp), function(i) {
   if (n_eff_sp[i] == 0) return(NULL)
-  fit_ext(y_eff_sp[i, ], n_eff_sp[i], X_sp)
+  fit_ext(y_eff_sp[i, ], n_eff_sp[i], X_sp, grp_sp)
 })
 
 fits_sp_eff_cdr <- lapply(seq_len(n_prot_sp), function(i) {
   if (n_eff_sp[i] == 0) return(NULL)
-  fit_ext(y_eff_sp[i, ], n_eff_sp[i], X_sp_cdr)
+  fit_ext(y_eff_sp[i, ], n_eff_sp[i], X_sp_cdr, grp_sp)
 })
 ```
 
