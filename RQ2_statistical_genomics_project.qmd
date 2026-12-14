@@ -118,6 +118,7 @@ detect_separation <- function(y, n, groups) {
 }
 
 fit_ext <- function(y, n, X, groups, priorCount = 0.1) {
+  if (n <= 0) return(NULL)
   f <- suppressWarnings(
     glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
   )
@@ -187,7 +188,7 @@ test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_
     hit <- which(vpost < 1)
     vpost[hit] <- 1; dfpost[hit] <- Inf
   }
-  est <- sapply(fits, function(f) sum(L * f$coef))
+  est <- vapply(fits, function(f) if (is.null(f)) NA_real_ else sum(L * f$coef), numeric(1))
   se <- sqrt(vapply(fits, function(f) if (is.null(f$vcov)) NA_real_ else as.numeric(t(L) %*% f$vcov %*% L), numeric(1))) * sqrt(vpost)
   t <- est / se
   data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
