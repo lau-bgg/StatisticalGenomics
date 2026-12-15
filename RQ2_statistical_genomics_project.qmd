@@ -12,13 +12,10 @@ Load the required packages.
 library("msqrob2")
 library("QFeatures")
 library("limma")
-library("arm")
-library("brglm2")
-library("logistf")
-library("lme4")
 library("dplyr")
 library("tidyr")
 ```
+
 
 ## Initial functions
 
@@ -76,32 +73,6 @@ test_contrast <- function(fits, L, bound = TRUE) {
 }
 ```
 
-## Test dataset
-
-I am going to use a test dataset until we have the real parameters for the simulation.
-
-```{r}
-set.seed(49)
-nProt <- 200
-npep  <- sample(c(1, 2, 5, 10, 30), nProt, replace = TRUE)
-alpha <- rnorm(nProt, 0, 1.5)
-beta  <- c(rep(0, 150), rep(2, 50))     # 150 null, 50 with effect
-
-sim <- simulate_dataset(nProt, nPerGroup = 5, npep = npep,
-                        alpha = alpha, beta = beta,
-                        sdPep = 1, sdSample = 0.5)
-
-X    <- model.matrix(~ factor(sim$x))
-fits <- lapply(1:nProt, function(i) fit_baseline(sim$y[i, ], sim$n[i], X))
-res  <- test_contrast(fits, L = c(0, 1))
-```
-
-```{r}
-disp <- sapply(fits, `[[`, "dispersion")
-summary(disp)
-mean(disp < 1, na.rm = TRUE)   # fraction with underdispersion
-hist(disp, breaks = 50)
-```
 
 ## New fitter function extended (including separation correction)
 
@@ -134,32 +105,6 @@ fit_ext <- function(y, n, X, groups, priorCount = 0.1) {
 }
 ```
 
-## Try with the test dataset
-
-```{r}
-groups <- sim$x
-fits <- lapply(1:nProt, function(i) fit_ext(sim$y[i, ], sim$n[i], X, groups))
-res  <- test_contrast(fits, L = c(0, 1))
-```
-
-## Compare Pearson and deviance-based dispersions
-
-```{r}
-df_disp <- data.frame(
-  protein = seq_along(fits),
-  n_pep    = sim$n,
-  deviance = sapply(fits, function(x) x$dispersion),
-  pearson  = sapply(fits, function(x) x$disp_pearson)
-)
-
-# Difference
-df_disp$diff <- df_disp$pearson - df_disp$deviance
-
-head(df_disp, 20)
-
-# Correlation
-cor(df_disp$deviance, df_disp$pearson)
-```
 
 ## New extended test_contrast function
 
@@ -193,7 +138,122 @@ test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_
   t <- est / se
   data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
 }
+
+# Simulated dataset with invariant peptides correction
+simulate_dataset_eff <- function(nProt, nPerGroup, npep, alpha, beta, sdPep, sdSample) {
+  x <- rep(0:1, each = nPerGroup)
+  nSamples <- length(x)
+  u <- rnorm(nSamples, 0, sdSample) 
+
+  y_eff <- matrix(0L, nrow = nProt, ncol = nSamples)
+  n_eff <- integer(nProt)
+
+  y <- t(sapply(seq_len(nProt), function(i) {
+    b <- rnorm(npep[i], 0, sdPep)
+    eta <- outer(alpha[i] + b, beta[i] * x + u, "+")
+    z <- matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i])
+
+    keep <- rowSums(z) > 0 & rowSums(z) < nSamples
+    n_eff[i] <<- sum(keep)
+    y_eff[i, ] <<- colSums(z[keep, , drop = FALSE])
+
+    colSums(z)
+  }))
+
+  list(y = y, n = npep, y_eff = y_eff, n_eff = n_eff, x = x, truth = beta != 0)
+}
+
+summarize_by_n1 <- function(res_list, fits_list, n_vec, is_null, alpha = 0.05) {
+  strata <- ifelse(n_vec == 1, "n = 1", "n > 1")
+
+  do.call(rbind, lapply(names(res_list), function(m) {
+    res  <- res_list[[m]]
+    fits <- fits_list[[m]]
+    fdr  <- p.adjust(res$p, method = "BH")
+    sep  <- vapply(fits, function(f) isTRUE(f$separated), logical(1))
+    disp_col <- if (grepl("Baseline", m)) "dispersion" else "disp_pearson"
+    disp <- vapply(fits, function(f) if (is.null(f)) NA_real_ else f[[disp_col]], numeric(1))
+
+    do.call(rbind, lapply(c("n = 1", "n > 1"), function(st) {
+      idx      <- which(strata == st)
+      idx_null <- idx[is_null[idx]]
+      idx_alt  <- idx[!is_null[idx]]
+      sig_st   <- idx[which(fdr[idx] < alpha)]
+
+      data.frame(
+        Method    = m,
+        Stratum   = st,
+        N_prot    = length(idx),
+        Frac_Sep  = mean(sep[idx], na.rm = TRUE),
+        Med_Disp  = median(disp[idx], na.rm = TRUE),
+        Frac_Bnd1 = mean(disp[idx] <= 1, na.rm = TRUE),
+        Frac_NA   = mean(is.na(res$p[idx])),
+        Type1_05  = mean(res$p[idx_null] < alpha, na.rm = TRUE),
+        Power_05  = if (length(idx_alt) > 0) mean(res$p[idx_alt] < alpha, na.rm = TRUE) else NA_real_,
+        FDP_FDR05 = if (length(sig_st) > 0) mean(is_null[sig_st]) else 0
+      )
+    }))
+  }))
+}
 ```
+
+
+## Test dataset
+
+I am going to use a test dataset until we have the real parameters for the simulation.
+
+```{r}
+set.seed(49)
+nProt <- 200
+npep  <- sample(c(1, 2, 5, 10, 30), nProt, replace = TRUE)
+alpha <- rnorm(nProt, 0, 1.5)
+beta  <- c(rep(0, 150), rep(2, 50))     # 150 null, 50 with effect
+
+sim <- simulate_dataset(nProt, nPerGroup = 5, npep = npep,
+                        alpha = alpha, beta = beta,
+                        sdPep = 1, sdSample = 0.5)
+
+X    <- model.matrix(~ factor(sim$x))
+fits <- lapply(1:nProt, function(i) fit_baseline(sim$y[i, ], sim$n[i], X))
+res  <- test_contrast(fits, L = c(0, 1))
+```
+
+```{r}
+disp <- sapply(fits, `[[`, "dispersion")
+summary(disp)
+mean(disp < 1, na.rm = TRUE)   # fraction with underdispersion
+hist(disp, breaks = 50)
+```
+
+
+## Try with the test dataset
+
+```{r}
+groups <- sim$x
+fits <- lapply(1:nProt, function(i) fit_ext(sim$y[i, ], sim$n[i], X, groups))
+res  <- test_contrast(fits, L = c(0, 1))
+```
+
+
+## Compare Pearson and deviance-based dispersions
+
+```{r}
+df_disp <- data.frame(
+  protein = seq_along(fits),
+  n_pep    = sim$n,
+  deviance = sapply(fits, function(x) x$dispersion),
+  pearson  = sapply(fits, function(x) x$disp_pearson)
+)
+
+# Difference
+df_disp$diff <- df_disp$pearson - df_disp$deviance
+
+head(df_disp, 20)
+
+# Correlation
+cor(df_disp$deviance, df_disp$pearson)
+```
+
 
 ## Overdispersion correction
 
@@ -237,35 +297,10 @@ data.frame(
 )
 ```
 
+
 ## Invariant peptides correction
 
 We need to know the effective size (neff) and effective counts (yeff) by removing the invariant ones.
-
-```{r}
-# Simulated dataset with invariant peptides correction
-simulate_dataset_eff <- function(nProt, nPerGroup, npep, alpha, beta, sdPep, sdSample) {
-  x <- rep(0:1, each = nPerGroup)
-  nSamples <- length(x)
-  u <- rnorm(nSamples, 0, sdSample) 
-
-  y_eff <- matrix(0L, nrow = nProt, ncol = nSamples)
-  n_eff <- integer(nProt)
-
-  y <- t(sapply(seq_len(nProt), function(i) {
-    b <- rnorm(npep[i], 0, sdPep)
-    eta <- outer(alpha[i] + b, beta[i] * x + u, "+")
-    z <- matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i])
-
-    keep <- rowSums(z) > 0 & rowSums(z) < nSamples
-    n_eff[i] <<- sum(keep)
-    y_eff[i, ] <<- colSums(z[keep, , drop = FALSE])
-
-    colSums(z)
-  }))
-
-  list(y = y, n = npep, y_eff = y_eff, n_eff = n_eff, x = x, truth = beta != 0)
-}
-```
 
 We try it to see the results.
 
@@ -287,7 +322,7 @@ res_eff  <- test_contrast_ext(fits_eff, L = c(0, 1, 0))
 ```
 
 
-# Comparison of the different fitters (5 cases)
+## Comparison of the different fitters (5 cases)
 
 Simulate dataset.
 
@@ -413,41 +448,6 @@ knitr::kable(head(subset(power_summary, effect == "moderate"), 15), digits = 3, 
 ```
 
 Separation of cases n=1 and n>1.
-
-```{r}
-summarize_by_n1 <- function(res_list, fits_list, n_vec, is_null, alpha = 0.05) {
-  strata <- ifelse(n_vec == 1, "n = 1", "n > 1")
-
-  do.call(rbind, lapply(names(res_list), function(m) {
-    res  <- res_list[[m]]
-    fits <- fits_list[[m]]
-    fdr  <- p.adjust(res$p, method = "BH")
-    sep  <- vapply(fits, function(f) isTRUE(f$separated), logical(1))
-    disp_col <- if (grepl("Baseline", m)) "dispersion" else "disp_pearson"
-    disp <- vapply(fits, function(f) if (is.null(f)) NA_real_ else f[[disp_col]], numeric(1))
-
-    do.call(rbind, lapply(c("n = 1", "n > 1"), function(st) {
-      idx      <- which(strata == st)
-      idx_null <- idx[is_null[idx]]
-      idx_alt  <- idx[!is_null[idx]]
-      sig_st   <- idx[which(fdr[idx] < alpha)]
-
-      data.frame(
-        Method    = m,
-        Stratum   = st,
-        N_prot    = length(idx),
-        Frac_Sep  = mean(sep[idx], na.rm = TRUE),
-        Med_Disp  = median(disp[idx], na.rm = TRUE),
-        Frac_Bnd1 = mean(disp[idx] <= 1, na.rm = TRUE),
-        Frac_NA   = mean(is.na(res$p[idx])),
-        Type1_05  = mean(res$p[idx_null] < alpha, na.rm = TRUE),
-        Power_05  = if (length(idx_alt) > 0) mean(res$p[idx_alt] < alpha, na.rm = TRUE) else NA_real_,
-        FDP_FDR05 = if (length(sig_st) > 0) mean(is_null[sig_st]) else 0
-      )
-    }))
-  }))
-}
-```
 
 Now we try it with the simulation data.
 
@@ -845,7 +845,7 @@ cp_summary <- do.call(rbind, lapply(names(res_cp_list), function(m) {
     Method     = m,
     Sens_FDR05 = mean(fdr[is_spike_cp] < 0.05, na.rm = TRUE),
     FP_Bg_p05  = mean(p[!is_spike_cp] < 0.05, na.rm = TRUE),
-    FDP_FDR05  = if (length(sig) > 0) mean(!is_spike[sig]) else 0,
+    FDP_FDR05  = if (length(sig) > 0) mean(!is_spike_cp[sig]) else 0,
     Frac_Bound = mean(is.infinite(res$df) & !is.na(p)),
     Frac_NA    = mean(is.na(p))
   )
@@ -894,7 +894,8 @@ for (m in names(res_cp_list)) {
 }
 ```
 
-# Mock data
+
+## Mock data
 
 Import Mock data. 
 
