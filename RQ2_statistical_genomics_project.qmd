@@ -669,6 +669,233 @@ for (m in names(res_pe_list)) {
 ```
 
 
+## CPTAC data
+
+Import CPTAC data.
+
+```{r}
+options(timeout = 600)
+precursorFile <- "https://github.com/statOmics/msqrob2data/raw/refs/heads/main/dda/cptacAvsB_lab3/peptides.txt"
+
+precursors <- read.table(
+  precursorFile,
+  sep = "\t",
+  header = TRUE
+)
+head(precursors)
+```
+
+We already know UPS1 proteins are differentially abundant, yeast proteins are not.
+
+```{r}
+precursors <- precursors |> 
+  mutate(species = grepl(pattern = "UPS",Proteins) |> 
+           as.factor() |>
+           recode("TRUE"="ups","FALSE" = "yeast"))
+precursors |> 
+  pull(species) |>
+  table()
+```
+
+Sample annotation table.
+
+```{r}
+# Search for the intensity columns
+int_cols <- grep("^Intensity.", colnames(precursors), value = TRUE)
+
+# Build the annotation table
+annot_cptac <- data.frame(
+  runCol = int_cols,
+  stringsAsFactors = FALSE
+) |>
+  mutate(
+    sampleId  = sub("^Intensity.", "", runCol),           # ex. "6A_7"
+    condition = sub("^6([AB])_.*", "\\1", sampleId),      # take "A" or "B"
+    rep       = sub("^6[AB]_", "", sampleId)              # take "7", "8", "9"
+  )
+
+annot_cptac
+```
+
+Quality filtering of the data.
+
+```{r}
+# Remove reverse decoys, contaminants, and rows with missing protein/sequence IDs,
+# then keep only unique protein-peptide pairs
+precursors_cp <- precursors |>
+  dplyr::filter(
+    is.na(Reverse) | Reverse != "+",
+    is.na(Potential.contaminant) | Potential.contaminant != "+",
+    !is.na(Proteins), Proteins != "",
+    !is.na(Sequence), Sequence != ""
+  ) |>
+  dplyr::distinct(Proteins, Sequence, .keep_all = TRUE)
+
+# Extract sample intensity matrix and convert to binary presence/absence (1 = detected, 0 = missing/zero)
+int_mat_cp <- as.matrix(precursors_cp[, annot_cptac$runCol])
+det_mat_cp <- 1L * (!is.na(int_mat_cp) & int_mat_cp > 0)
+
+# Keep only peptides detected in at least one sample and align both objects
+has_det       <- rowSums(det_mat_cp) > 0
+precursors_cp <- precursors_cp[has_det, ]
+det_mat_cp    <- det_mat_cp[has_det, , drop = FALSE]
+```
+
+Initialize the variables we need.
+
+```{r}
+samples_cp <- annot_cptac$runCol
+sample_ids_cp <- annot_cptac$sampleId
+prots_cp   <- sort(unique(precursors_cp$Proteins))
+n_prot_cp  <- length(prots_cp)
+n_samp_cp  <- length(samples_cp)
+
+y_cp     <- matrix(0L, nrow = n_prot_cp, ncol = n_samp_cp, dimnames = list(prots_cp, sample_ids_cp))
+n_cp     <- integer(n_prot_cp)
+y_eff_cp <- matrix(0L, nrow = n_prot_cp, ncol = n_samp_cp, dimnames = list(prots_cp, sample_ids_cp))
+n_eff_cp <- integer(n_prot_cp)
+
+row_idx_by_prot <- split(seq_len(nrow(precursors_cp)), precursors_cp$Proteins)
+```
+
+Compute n, n_eff, y, and y_eff for each protein group.
+
+```{r}
+for (i in seq_along(prots_cp)) {
+  rows_i <- row_idx_by_prot[[prots_cp[i]]]
+  peps   <- unique(precursors_cp$Sequence[rows_i])
+  n_cp[i] <- length(peps)
+
+  mat_pp <- matrix(0L, nrow = length(peps), ncol = n_samp_cp, dimnames = list(peps, sample_ids_cp))
+  idx_r  <- match(precursors_cp$Sequence[rows_i], peps)
+
+  for (r in seq_along(rows_i)) {
+    det_row <- det_mat_cp[rows_i[r], ]
+    mat_pp[idx_r[r], ] <- pmax(mat_pp[idx_r[r], ], as.integer(det_row))
+  }
+
+  y_cp[i, ] <- colSums(mat_pp)
+
+  row_s       <- rowSums(mat_pp)
+  var_rows    <- which(row_s > 0 & row_s < n_samp_cp)
+  n_eff_cp[i] <- length(var_rows)
+  if (n_eff_cp[i] > 0) {
+    y_eff_cp[i, ] <- colSums(mat_pp[var_rows, , drop = FALSE])
+  }
+}
+
+# Flag spike-in UPS proteins
+is_spike_cp <- grepl("UPS", prots_cp)
+```
+
+Design matrix.
+
+```{r}
+grp_cp <- factor(annot_cptac$condition, levels = c("A", "B"))
+X_cp <- model.matrix(~ grp_cp)
+cdr_cp <- colSums(y_cp) / sum(n_cp)
+X_cp_cdr <- cbind(X_cp, cdr = cdr_cp)
+```
+
+GLM fitting.
+
+```{r}
+fits_cp_base <- lapply(seq_len(n_prot_cp), function(i) {
+  fit_ext(y_cp[i, ], n_cp[i], X_cp, grp_cp)
+})
+
+fits_cp_cdr <- lapply(seq_len(n_prot_cp), function(i) {
+  fit_ext(y_cp[i, ], n_cp[i], X_cp_cdr, grp_cp)
+})
+
+fits_cp_eff <- lapply(seq_len(n_prot_cp), function(i) {
+  if (n_eff_cp[i] == 0) return(NULL)
+  fit_ext(y_eff_cp[i, ], n_eff_cp[i], X_cp, grp_cp)
+})
+
+fits_cp_eff_cdr <- lapply(seq_len(n_prot_cp), function(i) {
+  if (n_eff_cp[i] == 0) return(NULL)
+  fit_ext(y_eff_cp[i, ], n_eff_cp[i], X_cp_cdr, grp_cp)
+})
+```
+
+Contrasts.
+
+```{r}
+res_cp_list <- list(
+  res_cp_Baseline = test_contrast_ext(fits_cp_base, L = c(0, 1), disp = "deviance", bound = TRUE, exclude_sep = FALSE),
+  res_cp_PearsonUnb = test_contrast_ext(fits_cp_base, L = c(0, 1), disp = "pearson", bound = FALSE, exclude_sep = TRUE),
+  res_cp_PearsonBnd = test_contrast_ext(fits_cp_base, L = c(0, 1), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
+  res_cp_CDR = test_contrast_ext(fits_cp_cdr, L = c(0, 1, 0), disp = "pearson", bound = TRUE,  exclude_sep = TRUE),
+  res_cp_EffTrials = test_contrast_ext(fits_cp_eff, L = c(0, 1), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
+  res_cp_Eff_CDR = test_contrast_ext(fits_cp_eff_cdr, L = c(0, 1, 0), disp = "pearson", bound = TRUE, exclude_sep = TRUE)
+)
+```
+
+Summary results.
+
+```{r}
+cp_summary <- do.call(rbind, lapply(names(res_cp_list), function(m) {
+  res <- res_cp_list[[m]]
+  p   <- res$p
+  fdr <- p.adjust(p, method = "BH")
+  sig <- which(fdr < 0.05)
+
+  data.frame(
+    Method     = m,
+    Sens_FDR05 = mean(fdr[is_spike] < 0.05, na.rm = TRUE),
+    FP_Bg_p05  = mean(p[!is_spike] < 0.05, na.rm = TRUE),
+    FDP_FDR05  = if (length(sig) > 0) mean(!is_spike[sig]) else 0,
+    Frac_Bound = mean(is.infinite(res$df) & !is.na(p)),
+    Frac_NA    = mean(is.na(p))
+  )
+}))
+
+knitr::kable(cp_summary, digits = 3, row.names = FALSE)
+```
+
+Distinguishing n=1 from n>1.
+
+```{r}
+fits_cp_map <- list(
+  res_cp_Baseline   = fits_cp_base,
+  res_cp_PearsonUnb = fits_cp_base,
+  res_cp_PearsonBnd = fits_cp_base,
+  res_cp_CDR        = fits_cp_cdr,
+  res_cp_EffTrials  = fits_cp_eff,
+  res_cp_Eff_CDR    = fits_cp_eff_cdr
+)
+
+n1_cp_summary <- summarize_by_n1(
+  res_list  = res_cp_list,
+  fits_list = fits_cp_map,
+  n_vec     = n,
+  is_null   = !is_spike
+)
+
+knitr::kable(n1_cp_summary, digits = 3, row.names = FALSE)
+```
+
+P-values histogram.
+
+```{r}
+par(mfrow = c(2, 3))
+for (m in names(res_cp_list)) {
+  p_bg <- res_cp_list[[m]]$p[!is_spike]
+  hist(
+    p_bg,
+    breaks = 20,
+    xlim   = c(0, 1),
+    main   = m,
+    xlab   = "p-value (Human background)",
+    col    = "steelblue",
+    border = "white"
+  )
+}
+```
+
+
+
 
 
 ## Spike-in data
