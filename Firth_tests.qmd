@@ -51,6 +51,8 @@ library("ggcorrplot")
 
 ## Functions that I will need
 
+Esta es la función base que nos da el enunciado
+
 ```{r}
 test_contrast <- function(fits, L, bound = TRUE) {
   disp <- sapply(fits, `[[`, "dispersion")
@@ -73,9 +75,9 @@ test_contrast <- function(fits, L, bound = TRUE) {
 
 ## Fitting functions
 
-"El prior de Jeffreys penaliza las estimaciones extremas, proporcionalmente a la raíz del determinante de la información de Fisher, y garantiza β finitos. Los coeficientes se estiman en la escala logit, así que el efecto entre condiciones es un log odds ratio."
+### Fit base
 
-Fit base
+Función que nos dan ellos
 
 ```{r}
 ## y: counts per sample, n: number of peptides, X: design matrix
@@ -94,7 +96,21 @@ fit_baseline <- function(y, n, X, priorCount = 0.1) {
 
 ```
 
-Firht's fit
+### Firht's fit
+
+"El prior de Jeffreys penaliza las estimaciones extremas, proporcionalmente a la raíz del determinante de la información de Fisher, y garantiza β finitos. Los coeficientes se estiman en la escala logit, así que el efecto entre condiciones es un log odds ratio."
+
+La idea en esta penalización es añadir un término de penalización en el calculo de la maxima verosimilitud. Esta penalización depende de la información de fisher que a su vez depende de los datos que ya tenemos por lo uqe a diferencia de un prior count, este tipo de penalización no depende arbitrariamente de un valor decidido por el humano.
+
+El enunciado nos pide que probemos usemos un paquete de r `brglm2` con dos tipos de métodos : `AS_mean`y `MPL_Jeffreys`
+
+Ambos siguen la misma idea de penalización: añadir un término que no dependa de un valor arbitrario.
+
+- `MPL_Jeffreys` : penaliza en el cálculo de la verosimilitud
+
+-  `AS_mean` : penaliza en el cálculo del score añadiendo un término A. Este témino lo que hace es cancelar el sesgo de primer orden de la media del estimador (es un error que sale solo al calcular parámetros con maxima verosimilitud y que es especialmente grane cuando hay pocas muestras). Es bastante curioso porque este término A es realmente la derivada parcial de la penalización de Jeffreys.
+
+Ambos métodos hacen lo mismo si tratan datos que siguen distribuciones de familias exponenciales con el enlace canónino (es decir, el link de toda la vida, que no le modifican ni nada). Por tanto, como este es el caso, el restultado de ambos ajustes en este proyecto debería ser el mismo para los dos métodos.
 
 ```{r}
 fit_firth <- function(y, n, X, type) {
@@ -125,9 +141,21 @@ fit_firth <- function(y, n, X, type) {
 
 ## LRT function
 
+Para testear la hipótesis se puede usar Wald test como en `test_contrast()` o usar LRT.
+
+Se ha visto que Wald test cuando hay separación falla (SE crece muy rápido y los pvalores se sobreestiman), pero LRT usa directamente l(beta) por lo que es mucho más fiable.
+
+Hay dos funciones:
+
+- LRT normal
+
+- LRT penalizado
+
+La diferencia es que el penalizado coge l(beta)-verosimilitud penalizado
+
 ```{r}
 # LRT clásico (sin penalizar)
-lr_ml <- function(y, n, x, priorCount = 0) {
+lr_ml <- function(y, n, x, priorCount = 0.1) {
   resp <- cbind(y, n - y) + priorCount # dos columnas detectados y no detectados
   full <- suppressWarnings(glm(resp ~ x, family = binomial())) #modelo completo
   null <- suppressWarnings(glm(resp ~ 1, family = binomial())) #modelo nulo: una sola p para todas las muestras (β₁ = 0)
@@ -167,11 +195,11 @@ Dos matices:
 
 ## Logistf
 
-paquete que tienen muy en cuenta la penalización pero no tiene nada en cuenta la moderación que hacen las funciones test
+Este paquete hace la penalización de forma automática, además también hace los test pero al hacer los test no tiene en cuenta la moderación que hace el `test_contrast()`. Por eso he decidido no utilizarla. La dejo aquí escrita pero no creo que la incluya en el informe final. Haré un comentario.
 
 ```{r}
 
-lr_firth <- function(y, n, x) {
+lr_firth_logistf <- function(y, n, x) {
   
   # Construir datos agrupados en formato binario
   d <- data.frame(
@@ -236,31 +264,45 @@ test_lrt <- function(LR, fits, bound = TRUE) {
 }
 ```
 
-## Métricas
-
 # Try functions on data
 
 ## Data
 
 ```{r}
-peptideFile <- "https://github.com/statOmics/msqrob2data/raw/refs/heads/main/dda/cptacAvsB_lab3/peptides.txt" peptides <- data.table::fread(peptideFile,                                check.names = TRUE,                                integer64 = "double") head(peptides)
+peptideFile <- "https://github.com/statOmics/msqrob2data/raw/refs/heads/main/dda/cptacAvsB_lab3/peptides.txt" 
+
+peptides <- data.table::fread(peptideFile,                                check.names = TRUE,integer64 = "double") 
+head(peptides)
 ```
 
 ```{r}
-quantCols <- grep("Intensity[.]", names(peptides), value = TRUE) peptides <- peptides |>    mutate(species = grepl(pattern = "UPS",Proteins) |>             as.factor() |>            recode("TRUE"="ups","FALSE" = "yeast"))
+quantCols <- grep("Intensity[.]", 
+                  names(peptides), 
+                  value = TRUE) 
+peptides <- peptides |>    
+  mutate(species = grepl(pattern = "UPS",Proteins) |>             as.factor() |>            
+           recode("TRUE"="ups","FALSE" = "yeast"))
 ```
 
 ```{r}
-(annot <- data.frame(quantCols = quantCols) |> #1.     mutate(sampleId = gsub("Intensity[.]6","", quantCols), #2.             condition = substr(sampleId,1,1), #3.            rep = substr(sampleId, 3, 3)) #4. )
+(annot <- data.frame(quantCols = quantCols) |>      
+    mutate(sampleId = gsub("Intensity[.]6","", quantCols),   
+           condition = substr(sampleId,1,1),            
+           rep = substr(sampleId, 3, 3)) )
 ```
 
 ```{r}
-(qf <- readQFeatures(assayData = peptides,                       colData = annot,                      name = "peptides",                      fnames = "Sequence") )
+(qf <- readQFeatures(assayData = peptides,                       
+                     colData = annot,                      
+                     name = "peptides",                     
+                     fnames = "Sequence") )
 ```
 
-```{r}
+No hace falta log transformar ni normalizar
+
+```{r, warning=FALSE}
 qf <- zeroIsNA(qf, "peptides") # convert 0 to NA 
-qf <- logTransform(qf, base = 2, i = "peptides", name = "peptides_log") 
+# qf <- logTransform(qf, base = 2, i = "peptides", name = "peptides_log") 
 qf <- filterFeatures(   qf, ~ Proteins != "" & ## Remove failed protein inference     
                           !grepl(";", Proteins)) ## Remove protein groups 
 qf <- filterFeatures(qf, ~ Reverse != "+" & ## Remove decoys                        
@@ -268,19 +310,19 @@ qf <- filterFeatures(qf, ~ Reverse != "+" & ## Remove decoys
 nNaRes <- nNA(qf, "peptides") 
 range(nNaRes$nNAcols$pNA) 
 nObs <- 3 
-n <- ncol(qf[["peptides_log"]]) 
-(qf <- filterNA(qf, i = "peptides_log", pNA = (n - nObs) / n))   
-qf <- sweep( 
-  #Subtract log2 norm factor column-by-column (MARGIN = 2)   
-  qf,   
-  MARGIN = 2,   
-  STATS = nfLogMedianOfRatios(qf,"peptides_log"),   
-  i = "peptides_log",   
-  name = "peptides_norm" ) 
+n <- ncol(qf[["peptides"]]) 
+(qf <- filterNA(qf, i = "peptides", pNA = (n - nObs) / n))   
+# qf <- sweep( 
+#   #Subtract log2 norm factor column-by-column (MARGIN = 2)   
+#   qf,   
+#   MARGIN = 2,   
+#   STATS = nfLogMedianOfRatios(qf,"peptides_log"),   
+#   i = "peptides_log",   
+#   name = "peptides_norm" ) 
 
   
 qf <- aggregateFeatures(qf,
-                          i = "peptides_norm",                          
+                          i = "peptides",                          
                           fcol = "Proteins",                          
                           na.rm = TRUE,                         
                           name = "proteins" ) 
@@ -300,13 +342,9 @@ all(all(y <= n), identical(rownames(y), rownames(qf[["proteins"]])), nrow(X) == 
 
 - Firth_mean + Wald
 
-- Firth_mean + LRT
-
 - Firth_mean + LRT penalizado
 
 - Firth_Jeff + Wald
-
-- Firth_Jeff + LRT
 
 - Firth_Jeff + LRT penalizado
 
@@ -337,12 +375,36 @@ results_firth_mean[[1]]$dispersion
 results_firth_mean[[1]]$df
 ```
 
+### Comentario sobre los grados de libertad residuales
+
+La fórmula es: `df = muestras - número de parámetros`
+
+- En el baseline se modifican los conteos con el prior count por lo que no cambia df
+
+- En firth se modifica la estimación de los parámetros pero no cmabia ni el número de muestras ni el número de parámetros. df se mantiene
+
+Al penalizar, los coeficientes/parámetros se encogen.
+
+El ajuste que se está haciendo no es un ajsute lineal , por lo que y_hat ya no es una proyección exacta y no hay una distribución exacta que pueda explicar la distribución de los residuos.
+
+NOTE: fittear es realizar una proyección de Y en el espacio de X, al modificar no linealmente Y, Yhat ya no es la proyección exacta.
+
 ```{r}
 results_firth_jeff[[1]]$coef
 results_firth_jeff[[1]]$vcov
 results_firth_jeff[[1]]$dispersion
 results_firth_jeff[[1]]$df
 ```
+
+### Comment on covariance matrix
+
+La matriz de covarianzas es la inversa de la información de Fisher. Esto ocurre en todos los métodos e máxima versimilitud.
+
+Hay alguna fórmula qeu incluiré en el informe pero de momento explicación intuitiva:
+
+La información de fisher mide la curvatura de la log-verosimilitud. Lo que buscamos con la log verosimilitud es un máximo por lo que contra más curvatura tenga esa función, el pico del máximo será más estrecho y habrá menos incertidumbre de que ese es el máximo. Por tanto, la varianza es inversamente proporcional a la información de fisher - matriz de covarianzas.
+
+Entender esto es importante porque Wald tests dependen de la varianza para sus cálculos
 
 try with fit_baseline() - this part I think is 1a part
 
@@ -390,6 +452,8 @@ head(df_baseline)
 
 ## Test statistics
 
+EStas funciones hacen los test de cada proteina, después se usa el test\_() para hacer la moderación con todas
+
 ```{r}
 # LRT clásico
 LR_ml <- sapply(seq_len(nrow(y)), function(i) {
@@ -421,109 +485,111 @@ Trying the six combinations
 ```{r}
 L <- c(0, 1)
 
-# 1. Firth Mean + Wald
-wald_mean <- test_contrast(results_firth_mean, L)
+# 1. baseline + Wald
+wald_baseline <- test_contrast(results_baseline, L)
 
-# 2. Firth Mean + LRT
-lrt_mean <- test_lrt(LR_ml, results_firth_mean)
-
-# 3. Firth Mean + LRT penalizado
-lrt_pen_mean <- test_lrt(LR_pen, results_firth_mean)
+# 2. baseline + LRT
+lrt_baseline  <- test_lrt(LR_ml,  results_baseline) 
 
 
-# 4. Firth Jeffreys + Wald
+
+# 3. Firth Mean + Wald
+Firth_mean_wald <- test_contrast(results_firth_mean, L)
+
+# 4. Firth Mean + LRT penalizado
+Firth_mean_LRT <- test_lrt(LR_pen, results_firth_mean)
+
+
+
+# 5. Firth Jeffreys + Wald
 wald_Jeff <- test_contrast(results_firth_jeff, L)
-
-# 5. Firth Jeffreys + LRT
-lrt_Jeff <- test_lrt(LR_ml, results_firth_jeff)
 
 # 6. Firth Jeffreys + LRT penalizado
 lrt_pen_Jeff <- test_lrt(LR_pen, results_firth_jeff)
 ```
+
+Hay que usar firth con un LRT penalizado
 
 ## Firth results
 
 ```{r}
 comparison <- data.frame(
   Protein = rownames(y),
-  Wald_mean = wald_mean$p,
-  LRT_mean = lrt_mean$p,
-  LRT_pen_mean = lrt_pen_mean$p,
-  Wald_Jeff = wald_Jeff$p,
-  LRT_Jeff = lrt_Jeff$p,
+  Wald_base = wald_baseline$p,
+  LRT_base = lrt_baseline$p,
+  Firth_mean_wald = Firth_mean_wald$p,
+  Firth_mean_LRT = Firth_mean_LRT$p,
+  wald_Jeff = wald_Jeff$p,
   LRT_pen_Jeff = lrt_pen_Jeff$p
 )
 
 head(comparison)
 ```
 
-## Métricas - claude
+## Métricas
 
-No las he mirado, están hechas para unos datasets artificiales suyos -cambiarlo:
+Ground truth con el dataset este que estoy utiliznado, creo que no sirve para el resto de datasets o simulaciones
 
 ```{r}
-#type I error
-type1 <- function(p, strata, a) {
-  i <- type == "null"
-  tapply(p[i] < a, strata[i], mean, na.rm = TRUE)
-}
-for (a in c(0.05, 0.01)) {
-  print(type1(res$p, sim$n, a))
-  print(type1(res$p, sparsity, a))
-}
-hist(res$p[type == "null"], breaks = 20, main = "p bajo H0")
+truth <- ifelse(grepl("UPS", rownames(y)), "ups", "yeast")
 
-
+pvals <- data.frame(
+  Protein = rownames(y),
+  Wald_base = wald_baseline$p,
+  LRT_base = lrt_baseline$p,
+  Firth_mean_wald = Firth_mean_wald$p,
+  Firth_mean_LRT = Firth_mean_LRT$p,
+  wald_Jeff = wald_Jeff$p,
+  LRT_pen_Jeff = lrt_pen_Jeff$p
+)
 ```
 
-```{r}
+Error tipo I
 
-#sensibilidad y power
-power_fdp <- function(p, effect, a = 0.05) {
-  i <- type %in% c("null", effect)
-  q <- p.adjust(p[i], "BH")
+```{r}
+sapply(pvals, function(p) {
+  p0 <- p[truth == "yeast"]
+  c(a05 = mean(p0 < 0.05, na.rm = TRUE),
+    a01 = mean(p0 < 0.01, na.rm = TRUE),
+    NA_frac = mean(is.na(p0)))
+})
+hist(pvals$Wald_base, breaks = 50)
+```
+
+Power and FDP
+
+```{r}
+power_fdp <- function(p, truth, a = 0.05) {
+  q   <- p.adjust(p, "BH")
   sig <- !is.na(q) & q <= a
-  pos <- type[i] == effect
+  pos <- truth == "ups"
   c(sens = sum(sig & pos) / sum(pos),
-    FDP  = sum(sig & !pos) / max(1, sum(sig)))
+    FDP  = sum(sig & !pos) / max(1, sum(sig)),
+    n_sig = sum(sig))
 }
-
-power_fdp(res$p, "moderate")
-power_fdp(res$p, "onoff")
+t(sapply(pvals, power_fdp, truth = truth))
 ```
 
 ```{r}
-#sesgo y dispersion del log odds ratio
-marg <- function(eta) mean(plogis(eta + qnorm(ppoints(2000), 0, sdPep)))
-true_lor <- sapply(seq_len(G), function(i)
-  qlogis(marg(alpha[i] + beta[i])) - qlogis(marg(alpha[i])))
-
-tot <- function(g) rowSums(sim$y[, sim$x == g, drop = FALSE])
-separated <- tot(0) %in% 0 | tot(1) %in% 0 |
-  tot(0) == sim$n * sum(sim$x == 0) | tot(1) == sim$n * sum(sim$x == 1)
-
-i   <- type == "moderate" & !separated
-err <- res$est[i] - true_lor[i]
-c(sesgo = mean(err), sd = sd(err), RMSE = sqrt(mean(err^2)))
+fdp_tpr <- function(p, truth) {
+  o <- order(p); pos <- (truth == "ups")[o]
+  data.frame(TPR = cumsum(pos) / sum(pos),
+             FDP = cumsum(!pos) / seq_along(pos))
+}
 ```
 
 ```{r}
-# invarianza al cambiar la referencia?
-X2    <- model.matrix(~ I(1 - sim$x))
-fits2 <- lapply(seq_len(G), function(i) fit_firth(sim$y[i, ], sim$n[i], X2))
-res2  <- test_contrast(fits2, c(0, 1))
-
-max(abs(res$est + res2$est), na.rm = TRUE)  # debería ser ~0
-max(abs(res$p - res2$p), na.rm = TRUE)      # debería ser ~0
+prueba <- fdp_tpr(pvals$LRT_base, truth)
+plot(prueba)
 ```
 
-```{r}
-#diagnóstico?
-L    <- c(0, 1)
-res0 <- test_contrast(fits, L, bound = FALSE)
-unsc <- sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))
+Estratificar por separación
 
-c(en_el_limite = mean(res0$se^2 / unsc < 1, na.rm = TRUE),
-  separadas    = mean(separated),
-  fallidas     = mean(is.na(res$p)))
+```{r}
+tot <- function(g) rowSums(y[, annot$condition == g, drop = FALSE])
+sep <- tot("A") == 0 | tot("B") == 0 |
+  tot("A") == n * sum(annot$condition == "A") |
+  tot("B") == n * sum(annot$condition == "B")
+
+plot(sep)
 ```
