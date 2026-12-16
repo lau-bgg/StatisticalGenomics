@@ -478,6 +478,7 @@ names(LR_pen) <- rownames(y)
 head(LR_ml)
 head(LR_pen)
 
+
 ```
 
 Trying the six combinations
@@ -526,70 +527,213 @@ comparison <- data.frame(
 head(comparison)
 ```
 
-## Métricas
-
-Ground truth con el dataset este que estoy utiliznado, creo que no sirve para el resto de datasets o simulaciones
+## Try with synthetic dataset
 
 ```{r}
-truth <- ifelse(grepl("UPS", rownames(y)), "ups", "yeast")
+peptides <- readRDS("dataset_control_simple_ALL_NULL.rds")
+y <- peptides$y
+X <- peptides$x  
+n <- peptides$n             # péptidos por proteína 
+names(n) <- rownames(peptides)  
 
-pvals <- data.frame(
-  Protein = rownames(y),
-  Wald_base = wald_baseline$p,
-  LRT_base = lrt_baseline$p,
-  Firth_mean_wald = Firth_mean_wald$p,
-  Firth_mean_LRT = Firth_mean_LRT$p,
-  wald_Jeff = wald_Jeff$p,
-  LRT_pen_Jeff = lrt_pen_Jeff$p
-)
-```
+all(all(y <= n), identical(rownames(y), rownames(qf[["proteins"]])), nrow(X) == ncol(y)) 
 
-Error tipo I
-
-```{r}
-sapply(pvals, function(p) {
-  p0 <- p[truth == "yeast"]
-  c(a05 = mean(p0 < 0.05, na.rm = TRUE),
-    a01 = mean(p0 < 0.01, na.rm = TRUE),
-    NA_frac = mean(is.na(p0)))
+firth_synthetic <- lapply(seq_len(nrow(y)), function(i) {
+  fit_firth(
+    y = y[i, ],
+    n = n[i],
+    X = X,
+    type = "MPL_Jeffreys"
+  )
 })
-hist(pvals$Wald_base, breaks = 50)
+
+firth_synthetic[[1]]$coef
+firth_synthetic[[1]]$vcov
+firth_synthetic[[1]]$dispersion
+firth_synthetic[[1]]$df
+
+
+LR_pen <- sapply(seq_len(nrow(y)), function(i) {
+  lr_firth(
+    y = as.numeric(y[i, ]),
+    n = n[i],
+    x = annot$condition
+  )
+})
+
+lrt_pen_Jeff <- test_lrt(LR_pen, firth_synthetic)
 ```
 
-Power and FDP
+Estos resultados son raros. no hay intercepto, la matriz de covarianzas tiene un solo número y encima los grados de libertad no corresponden...
 
 ```{r}
-power_fdp <- function(p, truth, a = 0.05) {
-  q   <- p.adjust(p, "BH")
-  sig <- !is.na(q) & q <= a
-  pos <- truth == "ups"
-  c(sens = sum(sig & pos) / sum(pos),
-    FDP  = sum(sig & !pos) / max(1, sum(sig)),
-    n_sig = sum(sig))
+evaluate_dataset<- function(path, pc = 0.1, type = "AS_mean") {
+  sim <- readRDS(path)
+  y <- sim$y
+  n <- sim$n
+  x <- sim$x
+  G <- nrow(y)
+  X  <- model.matrix(~ x, data.frame(x = x))
+  X2 <- model.matrix(~ x2, data.frame(x2 = 1 - x))
+  L  <- c(0, 1)
+  rows <- seq_len(G)
+  
+  # 1. Ajustes
+  fb <- lapply(rows, function(i) fit_baseline(y[i, ], n[i], X, priorCount = pc))
+  ff <- lapply(rows, function(i) fit_firth(y[i, ], n[i], X, type))
+  
+  # 2. Estadísticos LR
+  LR_ml  <- sapply(rows, function(i) lr_ml(y[i, ], n[i], x, priorCount = pc))
+  LR_pen <- sapply(rows, function(i) lr_firth(y[i, ], n[i], x))
+  
+  # 3. Cuatro combinaciones coherentes
+  res <- list(
+    ML_Wald    = test_contrast(fb, L),
+    ML_LRT     = test_lrt(LR_ml,  fb),
+    Firth_Wald = test_contrast(ff, L),
+    Firth_LRTp = test_lrt(LR_pen, ff)
+  )
+  
+  # 4. Verdad y covariables (ajusta a lo que traiga cada dataset)
+  truth <- sim$truth
+  type_ <- if (!is.null(sim$type)) sim$type else ifelse(truth, "effect", "null")
+  
+  # 5. Diagnósticos (el LRT no da est)
+  tot <- function(g) rowSums(y[, x == g, drop = FALSE])
+  sep <- tot(0) == 0 | tot(1) == 0 | tot(0) == n * sum(x == 0) | tot(1) == n * sum(x == 1)
+  r0   <- test_contrast(ff, L, bound = FALSE)
+  unsc <- sapply(ff, function(f) drop(t(L) %*% f$vcov %*% L))
+  diag <- c(en_limite = mean(r0$se^2 / unsc < 1, na.rm = TRUE),
+            separadas = mean(sep))
+  
+  # 6. Invarianza (solo ajustes con coef)
+  ff2 <- lapply(rows, function(i) fit_firth(y[i, ], n[i], X2, type))
+  r2  <- test_contrast(ff2, L)
+  inv <- c(est = max(abs(res$Firth_Wald$est + r2$est), na.rm = TRUE),
+           p   = max(abs(res$Firth_Wald$p   - r2$p),   na.rm = TRUE))
+  
+  list(res = res, type = type_, sep = sep, n = n, diag = diag, inv = inv)
 }
-t(sapply(pvals, power_fdp, truth = truth))
+
+out <- evaluate_dataset("dataset_control_simple_ALL_NULL.rds")
 ```
 
 ```{r}
-fdp_tpr <- function(p, truth) {
-  o <- order(p); pos <- (truth == "ups")[o]
-  data.frame(TPR = cumsum(pos) / sum(pos),
-             FDP = cumsum(!pos) / seq_along(pos))
-}
+null <- out$type == "null"
+
+# Tipo I + fallos + uniformidad
+sapply(out$res, function(r) {
+  p <- r$p[null]
+  c(a05 = mean(p < 0.05, na.rm = TRUE),
+    a01 = mean(p < 0.01, na.rm = TRUE),
+    KS  = ks.test(p[!is.na(p)], "punif")$p.value,
+    NA_frac = mean(is.na(p)))
+})
+
+# Descubrimientos con BH (deberían ser ~0)
+sapply(out$res, function(r) sum(p.adjust(r$p, "BH") <= 0.05, na.rm = TRUE))
+
+# Histograma por método
+par(mfrow = c(2, 2))
+for (m in names(out$res)) hist(out$res[[m]]$p, breaks = 20, main = m, xlab = "p")
+
+out$diag; out$inv
 ```
 
 ```{r}
-prueba <- fdp_tpr(pvals$LRT_base, truth)
-plot(prueba)
+r <- out$res$Firth_Wald
+mean(r$est); sd(r$est)           # media distinta de 0 apunta a delta compartido
+
+mean(r$est) / (sd(r$est) / sqrt(nrow(r)))   # tamaño del desplazamiento en errores estándar
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")  # dónde se separa de la diagonal
+hist(out$res$ML_Wald$p, breaks = 50)
+sd(r$t)                    # debería ser ~1 si la escala del estadístico está bien calibrada
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")   # ¿dónde se separa de la diagonal?
 ```
 
-Estratificar por separación
+Parece que hay discreción de los datos:
+
+Discreción de los datos. Con y entero entre 0 y 15 y solo 6 muestras, los estadísticos toman pocos valores y los p-valores se agrupan. Esto suele dar un histograma con picos y huecos.
+
+Los histogramas salen raros
+
+Ver código y ver resultados
+
+### Underdispersion
 
 ```{r}
-tot <- function(g) rowSums(y[, annot$condition == g, drop = FALSE])
-sep <- tot("A") == 0 | tot("B") == 0 |
-  tot("A") == n * sum(annot$condition == "A") |
-  tot("B") == n * sum(annot$condition == "B")
+out <- evaluate_dataset("dataset_underdispersion_simple_ALL_NULL.rds")
+null <- out$type == "null"
 
-plot(sep)
+# Tipo I + fallos + uniformidad
+sapply(out$res, function(r) {
+  p <- r$p[null]
+  c(a05 = mean(p < 0.05, na.rm = TRUE),
+    a01 = mean(p < 0.01, na.rm = TRUE),
+    KS  = ks.test(p[!is.na(p)], "punif")$p.value,
+    NA_frac = mean(is.na(p)))
+})
+
+# Descubrimientos con BH (deberían ser ~0)
+sapply(out$res, function(r) sum(p.adjust(r$p, "BH") <= 0.05, na.rm = TRUE))
+
+# Histograma por método
+par(mfrow = c(2, 2))
+for (m in names(out$res)) hist(out$res[[m]]$p, breaks = 20, main = m, xlab = "p")
+
+out$diag; out$inv
+
+```
+
+```{r}
+r <- out$res$Firth_Wald
+mean(r$est); sd(r$est)           # media distinta de 0 apunta a delta compartido
+
+mean(r$est) / (sd(r$est) / sqrt(nrow(r)))   # tamaño del desplazamiento en errores estándar
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")  # dónde se separa de la diagonal
+hist(out$res$ML_Wald$p, breaks = 50)
+sd(r$t)                    # debería ser ~1 si la escala del estadístico está bien calibrada
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")   # ¿dónde se separa de la diagonal?
+```
+
+### Overdispersion
+
+```{r}
+out <- evaluate_dataset("dataset_overdispersion_simple_ALL_NULL.rds")
+null <- out$type == "null"
+
+# Tipo I + fallos + uniformidad
+sapply(out$res, function(r) {
+  p <- r$p[null]
+  c(a05 = mean(p < 0.05, na.rm = TRUE),
+    a01 = mean(p < 0.01, na.rm = TRUE),
+    KS  = ks.test(p[!is.na(p)], "punif")$p.value,
+    NA_frac = mean(is.na(p)))
+})
+
+# Descubrimientos con BH (deberían ser ~0)
+sapply(out$res, function(r) sum(p.adjust(r$p, "BH") <= 0.05, na.rm = TRUE))
+
+# Histograma por método
+par(mfrow = c(2, 2))
+for (m in names(out$res)) hist(out$res[[m]]$p, breaks = 20, main = m, xlab = "p")
+
+out$diag; out$inv
+```
+
+```{r}
+r <- out$res$Firth_Wald
+mean(r$est); sd(r$est)           # media distinta de 0 apunta a delta compartido
+
+mean(r$est) / (sd(r$est) / sqrt(nrow(r)))   # tamaño del desplazamiento en errores estándar
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")  # dónde se separa de la diagonal
+hist(out$res$ML_Wald$p, breaks = 50)
+sd(r$t)                    # debería ser ~1 si la escala del estadístico está bien calibrada
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")   # ¿dónde se separa de la diagonal?
 ```
