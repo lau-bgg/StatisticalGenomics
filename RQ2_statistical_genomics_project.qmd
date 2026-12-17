@@ -196,6 +196,41 @@ fit_peptide_glmer <- function(Z, x) {
 ```
 
 ```{r}
+# Summarize estimation bias and spread on finite log-odds ratio estimates (for simulation data)
+summarize_estimation <- function(res_list, beta, effect) {
+  effect_levels <- c("null", "moderate", "on_off") # True effect categories
+
+  # Iterate over every method in res_list
+  do.call(rbind, lapply(names(res_list), function(m) {
+    est <- res_list[[m]]$est # Estimated log-odds ratios
+    ok  <- is.finite(est) # Exclude NA and infinite estimates
+
+    # Compute metrics separatedly for each effect class
+    do.call(rbind, lapply(effect_levels, function(ef) {
+      idx <- which(ok & effect == ef) # Valid indices for effect type
+      
+      # Prevent for zero rows
+      if (length(idx) == 0) {
+        return(data.frame(
+          Method = m, Effect = ef, N_finite = 0L,
+          Bias = NA_real_, SD = NA_real_, IQR = NA_real_
+        ))
+      }
+      err <- est[idx] - beta[idx] # Estimation error relative to truth; positive = overestimation, negative = underestimation
+      data.frame(
+        Method   = m,
+        Effect   = ef,
+        N_finite = length(idx),# Count of valid finite estimates 
+        Bias     = mean(err), # Mean bias (0 = unbiased)
+        SD       = sd(err),   # Standard deviation of error
+        IQR      = IQR(err)   # Interquartile range of error
+      )
+    }))
+  }))
+}
+```
+
+```{r}
 # Function to evaluate test results distinguishing single-peptide (n = 1) vs multi-peptide (n > 1) proteins
 summarize_by_n1 <- function(res_list, fits_list, n_vec, is_null, alpha = 0.05) {
   strata <- ifelse(n_vec == 1, "n = 1", "n > 1") # Split proteins by peptide count
@@ -253,10 +288,11 @@ sim <- simulate_dataset_eff(
   alpha = alpha, beta = beta, sdPep = 1.0, sdSample = 0.5
 )
 
+# Proteins with no effect between conditions (useful for later statistics)
+is_null <- effect == "null"
 # Sparsity groups based on baseline detection (alpha)
-# Only useful if we separate later by sparsity
-# sparsity <- cut(plogis(alpha), breaks = c(0, 0.25, 0.75, 1),
-#                 labels = c("High", "Medium", "Low"), include.lowest = TRUE)
+sparsity <- cut(plogis(alpha), breaks = c(0, 0.25, 0.75, 1),
+                labels = c("High", "Medium", "Low"), include.lowest = TRUE)
 ```
 
 Fit the models.
@@ -306,11 +342,6 @@ res_list <- list(
   res_EffTrials = test_contrast_ext(fits_eff, L = c(0, 1), disp = "pearson", bound = FALSE,  exclude_sep = TRUE),
   res_CDR = test_contrast_ext(fits_cdr, L = c(0, 1, 0), disp = "pearson", bound = FALSE,  exclude_sep = TRUE),
   res_EffTrialsCDR = test_contrast_ext(fits_cdr_eff, L = c(0, 1, 0), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
-  
-  res_PearsonBnd = test_contrast_ext(fits_base, L = c(0, 1), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
-  res_CDR = test_contrast_ext(fits_cdr, L = c(0, 1, 0), disp = "pearson", bound = TRUE,  exclude_sep = TRUE),
-  res_EffTrials = test_contrast_ext(fits_eff, L = c(0, 1), disp = "pearson", bound = TRUE,  exclude_sep = TRUE),
-  res_EffTrialsCDR = test_contrast_ext(fits_cdr_eff, L = c(0, 1, 0), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
   res_GLMER = res_peptide_glmer
 )
 ```
@@ -332,31 +363,25 @@ time_summary <- data.frame(
 print(time_summary)
 ```
 
-
-Global Type I Error and bound fraction.
+Estimation results comparison.
 
 ```{r}
-is_null <- effect == "null"
+# Compute estimation bias and spread across effect types on finite estimates
+est_summary <- summarize_estimation(
+  res_list = res_list,
+  beta     = beta,
+  effect   = effect
+)
 
-null_summary <- do.call(rbind, lapply(names(res_list), function(m) {
-  res <- res_list[[m]]
-  p <- res$p[is_null]
-  data.frame(
-    Method = m,
-    Type1_05 = mean(p < 0.05, na.rm = TRUE),
-    Type1_01 = mean(p < 0.01, na.rm = TRUE),
-    Frac_Bound = mean(is.infinite(res$df) & !is.na(res$p)),
-    Frac_NA = mean(is.na(res$p))
-  )
-}))
-
-knitr::kable(null_summary, digits = 3, row.names = FALSE)
+knitr::kable(est_summary, digits = 3, row.names = FALSE)
 ```
+
+
 
 Null P-value Histograms.
 
 ```{r}
-par(mfrow = c(2, 3))
+par(mfrow = c(2, 4))
 for (m in names(res_list)) {
   hist(res_list[[m]]$p[is_null], breaks = 20, freq = FALSE,
        main = m, xlab = "p-value (null)")
@@ -405,12 +430,14 @@ Now we try it with the simulation data.
 
 ```{r}
 fits_sim_map <- list(
-  res_Baseline     = fits_base,
-  res_PearsonUnb   = fits_base,
-  res_PearsonBnd   = fits_base,
-  res_CDR          = fits_cdr,
-  res_EffTrials    = fits_eff,
-  res_EffTrialsCDR = fits_cdr_eff
+  res_Baseline = fits_base,
+  res_Pearson_Bnd_InclSep = fits_base,
+  res_Pearson_Unb_InclSep = fits_base,
+  res_PearsonUnb_ExclSep = fits_base,
+  res_EffTrials = fits_eff,
+  res_CDR = fits_cdr,
+  res_EffTrialsCDR = fits_cdr_eff,
+  res_GLMER = vector("list", n_prot)
 )
 
 n1_sim_summary <- summarize_by_n1(res_list, fits_sim_map, n_pep, is_null)
