@@ -216,9 +216,16 @@ fits_cdr_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$
 Run contrasts.
 
 ```{r}
+# Each new contrasts changes one factor from the previous one, except for res_CDR
 res_list <- list(
   res_Baseline = test_contrast_ext(fits_base, L = c(0, 1), disp = "deviance", bound = TRUE,  exclude_sep = FALSE),
-  res_PearsonUnb = test_contrast_ext(fits_base, L = c(0, 1), disp = "pearson", bound = FALSE, exclude_sep = TRUE),
+  res_Pearson_Bnd_InclSep = test_contrast_ext(fits_base, L = c(0, 1), disp = "pearson", bound = TRUE,  exclude_sep = FALSE),
+  res_Pearson_Unb_InclSep = test_contrast_ext(fits_base, L = c(0, 1), disp = "pearson", bound = FALSE,  exclude_sep = FALSE),
+  res_PearsonUnb_ExclSep = test_contrast_ext(fits_base, L = c(0, 1), disp = "pearson", bound = FALSE, exclude_sep = TRUE),
+  res_EffTrials = test_contrast_ext(fits_eff, L = c(0, 1), disp = "pearson", bound = FALSE,  exclude_sep = TRUE),
+  res_CDR = test_contrast_ext(fits_cdr, L = c(0, 1, 0), disp = "pearson", bound = FALSE,  exclude_sep = TRUE),
+  res_EffTrialsCDR = test_contrast_ext(fits_cdr_eff, L = c(0, 1, 0), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
+  
   res_PearsonBnd = test_contrast_ext(fits_base, L = c(0, 1), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
   res_CDR = test_contrast_ext(fits_cdr, L = c(0, 1, 0), disp = "pearson", bound = TRUE,  exclude_sep = TRUE),
   res_EffTrials = test_contrast_ext(fits_eff, L = c(0, 1), disp = "pearson", bound = TRUE,  exclude_sep = TRUE),
