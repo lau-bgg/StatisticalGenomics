@@ -169,7 +169,7 @@ summarize_by_n1 <- function(res_list, fits_list, n_vec, is_null, alpha = 0.05) {
 
 ## Comparison of the different fitters (5 cases)
 
-Simulate dataset.
+### Simulated dataset
 
 ```{r}
 n_prot      <- 2000
@@ -187,8 +187,9 @@ sim <- simulate_dataset_eff(
 )
 
 # Sparsity groups based on baseline detection (alpha)
-sparsity <- cut(plogis(alpha), breaks = c(0, 0.25, 0.75, 1),
-                labels = c("High", "Medium", "Low"), include.lowest = TRUE)
+# Only useful if we separate later by sparsity
+# sparsity <- cut(plogis(alpha), breaks = c(0, 0.25, 0.75, 1),
+#                 labels = c("High", "Medium", "Low"), include.lowest = TRUE)
 ```
 
 Fit the models.
@@ -200,8 +201,8 @@ groups <- sim$x
 # Baseline fits 
 fits_base <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X, groups))
 
-# CDR covariate
-cdr   <- colSums(sim$y) / sum(sim$n)
+# CDR covariate (Cellular Detection Rate)
+cdr   <- colSums(sim$y) / sum(sim$n) # Peptides detected per sample / total of peptides detected in all samples
 X_cdr <- cbind(X, cdr = cdr)
 fits_cdr <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X_cdr, groups))
 
