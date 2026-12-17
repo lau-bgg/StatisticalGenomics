@@ -17,103 +17,58 @@ library("tidyr")
 ```
 
 
-## Initial functions
-
-Load the predefined functions.
+## Extended and new functions 
 
 ```{r}
-# Simulated dataset 
-simulate_dataset <- function(nProt, nPerGroup, npep, alpha, beta,
-sdPep, sdSample) {
-  x <- rep(0:1, each = nPerGroup)
-  u <- rnorm(length(x), 0, sdSample) # shared by all proteins
-  y <- t(sapply(seq_len(nProt), function(i) {
-    b <- rnorm(npep[i], 0, sdPep)
-    eta <- outer(alpha[i] + b, beta[i] * x + u, "+")
-    colSums(matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i]))
-  }))
-  list(y = y, n = npep, x = x, truth = beta != 0)
-}
-```
-
-```{r}
-## y: counts per sample, n: number of peptides, X: design matrix
-fit_baseline <- function(y, n, X, priorCount = 0.1) {
-  f <- suppressWarnings(
-    glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
-  )
-  W <- f$weights
-  list(
-    coef = f$coefficients,
-    vcov = solve(crossprod(X * sqrt(W))), # (X'WX)^-1
-    dispersion = f$deviance / f$df.residual, # deviance-based, as msqrob2
-    df = f$df.residual
-  )
-}
-```
-
-```{r}
-# Evaluation harness
-test_contrast <- function(fits, L, bound = TRUE) {
-  disp <- sapply(fits, `[[`, "dispersion")
-  df <- sapply(fits, `[[`, "df")
-  ok <- is.finite(disp) & df > 0
-  sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
-  vpost <- dfpost <- rep(NA_real_, length(fits))
-  vpost[ok] <- sq$var.post
-  dfpost[ok] <- sq$df.prior + df[ok]
-  if (bound) {
-    hit <- which(vpost < 1)
-    vpost[hit] <- 1; dfpost[hit] <- Inf
-  }
-  est <- sapply(fits, function(f) sum(L * f$coef))
-  se <- sqrt(sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))) * sqrt(vpost)
-  t <- est / se
-  data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
-}
-```
-
-
-## New fitter function extended (including separation correction)
-
-```{r}
+# Function to detect whether a protein is separated between conditions
+# (all zero or all n within a group)
+# Returns a TRUE or FALSE value
 detect_separation <- function(y, n, groups) {
-  n_vec <- rep(n, length(y)) 
+  n_vec <- rep(n, length(y)) # Match n to each sample
   levels  <- unique(groups)
-  if (length(levels) < 2) return(FALSE)
+  if (length(levels) < 2) return(FALSE) # Need >= 2 groups to separate
 
+  # TRUE if any group has all 0s or all n detections
   any(vapply(levels, function(g) {
     idx <- which(groups == g)
     length(idx) > 0 && (all(y[idx] == 0) || all(y[idx] == n_vec[idx]))
   }, logical(1)))
 }
+```
 
+```{r}
+# Function to fit the GLM keeping info about if the protein is separated or not
+# It includes both deviance-based and Pearson dispersions
 fit_ext <- function(y, n, X, groups, priorCount = 0.1) {
-  if (n <= 0) return(NULL)
+  if (n <= 0) return(NULL) # Skip if there are no peptides for that protein
+  # Fit binomial GLM with priorCount added 
   f <- suppressWarnings(
     glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
   )
-  W <- f$weights
+  W <- f$weights # Observation weights from the fit
   list(
     coef = f$coefficients,
-    vcov = solve(crossprod(X * sqrt(W))),
-    dispersion = f$deviance / f$df.residual, # deviance-based               
-    disp_pearson = sum(f$residuals^2 * W) / f$df.residual,  # Pearson based
-    df = f$df.residual,
-    separated = detect_separation(y, n, groups)
+    vcov = solve(crossprod(X * sqrt(W))), # Unscaled (X'WX)^-1
+    dispersion = f$deviance / f$df.residual, # deviance-based dispersion            
+    disp_pearson = sum(f$residuals^2 * W) / f$df.residual,  # Pearson based dispersion
+    df = f$df.residual, # Residual degrees of freedom
+    separated = detect_separation(y, n, groups) # Group separation check
   )
 }
 ```
 
-
-## New extended test_contrast function
-
 ```{r}
+# Function to moderate dispersions with empirical Bayes and run contrast t-tests across proteins
 test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_sep = FALSE) {
+  # Pick deviance or Pearson dispersion column name
   disp_type <- if (disp == "deviance") "dispersion" else if (disp == "pearson") "disp_pearson"
   disp <- vapply(fits, function(f) if (is.null(f)) NA_real_ else f[[disp_type]], numeric(1))
   df   <- vapply(fits, function(f) if (is.null(f)) 0         else f[["df"]],      numeric(1))
+  
+  # Keep proteins with valid finite dispersion and positive df
   ok <- is.finite(disp) & df > 0
+  
+  # Estimate EB prior either excluding separated proteins or using all valid fits
   if (exclude_sep) {
     separated <- vapply(fits, function(f) isTRUE(f$separated), logical(1))
     ok_prior <- ok & !separated
@@ -121,6 +76,8 @@ test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_
   } else {
     sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
   }
+  
+  # Compute posterior dispersion and posterior degrees of freedom
   vpost <- dfpost <- rep(NA_real_, length(fits))
   if (is.infinite(sq$df.prior)) {
     vpost[ok] <- sq$var.prior
@@ -128,69 +85,81 @@ test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_
     vpost[ok] <- (sq$df.prior * sq$var.prior + df[ok] * disp[ok]) /
                  (sq$df.prior + df[ok])
   }
+  
+  # Bound posterior dispersion at 1 and set df to Inf when bounded
   dfpost[ok] <- sq$df.prior + df[ok]
   if (bound) {
     hit <- which(vpost < 1)
     vpost[hit] <- 1; dfpost[hit] <- Inf
   }
+  
+  # Compute contrast estimate, moderated SE, t-statistic, and two-sided p-value
   est <- vapply(fits, function(f) if (is.null(f)) NA_real_ else sum(L * f$coef), numeric(1))
   se <- sqrt(vapply(fits, function(f) if (is.null(f$vcov)) NA_real_ else as.numeric(t(L) %*% f$vcov %*% L), numeric(1))) * sqrt(vpost)
   t <- est / se
   data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
 }
+```
 
+```{r}
 # Simulated dataset with invariant peptides correction
 simulate_dataset_eff <- function(nProt, nPerGroup, npep, alpha, beta, sdPep, sdSample) {
-  x <- rep(0:1, each = nPerGroup)
+  x <- rep(0:1, each = nPerGroup) # Group indicator (0/1) per sample
   nSamples <- length(x)
-  u <- rnorm(nSamples, 0, sdSample) 
+  u <- rnorm(nSamples, 0, sdSample) # Sample-level random effects
 
-  y_eff <- matrix(0L, nrow = nProt, ncol = nSamples)
-  n_eff <- integer(nProt)
+  y_eff <- matrix(0L, nrow = nProt, ncol = nSamples) # Filtered counts per protein/sample
+  n_eff <- integer(nProt) # Count of non-invariant peptides per protein
 
+  # Simulate binary peptide detections (z) across peptides and samples per protein
   y <- t(sapply(seq_len(nProt), function(i) {
-    b <- rnorm(npep[i], 0, sdPep)
-    eta <- outer(alpha[i] + b, beta[i] * x + u, "+")
-    z <- matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i])
+    b <- rnorm(npep[i], 0, sdPep) # Peptide-level random effects
+    eta <- outer(alpha[i] + b, beta[i] * x + u, "+") # Log-odds matrix (peptides x samples)
+    z <- matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i]) # 0/1 detections
 
-    keep <- rowSums(z) > 0 & rowSums(z) < nSamples
+    keep <- rowSums(z) > 0 & rowSums(z) < nSamples  # Drop all-0 or all-1 peptides
     n_eff[i] <<- sum(keep)
     y_eff[i, ] <<- colSums(z[keep, , drop = FALSE])
 
-    colSums(z)
+    colSums(z) # Total detected peptides per sample for protein i
   }))
 
   list(y = y, n = npep, y_eff = y_eff, n_eff = n_eff, x = x, truth = beta != 0)
 }
+```
 
+```{r}
+# Function to evaluate test results distinguishing single-peptide (n = 1) vs multi-peptide (n > 1) proteins
 summarize_by_n1 <- function(res_list, fits_list, n_vec, is_null, alpha = 0.05) {
-  strata <- ifelse(n_vec == 1, "n = 1", "n > 1")
+  strata <- ifelse(n_vec == 1, "n = 1", "n > 1") # Split proteins by peptide count
 
+  # Loop over each method name in res_list
   do.call(rbind, lapply(names(res_list), function(m) {
-    res  <- res_list[[m]]
-    fits <- fits_list[[m]]
-    fdr  <- p.adjust(res$p, method = "BH")
-    sep  <- vapply(fits, function(f) isTRUE(f$separated), logical(1))
-    disp_col <- if (grepl("Baseline", m)) "dispersion" else "disp_pearson"
+    res  <- res_list[[m]] # Contrast results for method m
+    fits <- fits_list[[m]] # Model fits for method m
+    fdr  <- p.adjust(res$p, method = "BH") # Benjamini-Hochberg adjusted p-values
+    sep  <- vapply(fits, function(f) isTRUE(f$separated), logical(1)) # Separation flag per protein
+    disp_col <- if (grepl("Baseline", m)) "dispersion" else "disp_pearson" # Dispersion metric by method
     disp <- vapply(fits, function(f) if (is.null(f)) NA_real_ else f[[disp_col]], numeric(1))
 
+    # Compute summary metrics separately for "n = 1" and "n > 1"
     do.call(rbind, lapply(c("n = 1", "n > 1"), function(st) {
-      idx      <- which(strata == st)
-      idx_null <- idx[is_null[idx]]
-      idx_alt  <- idx[!is_null[idx]]
-      sig_st   <- idx[which(fdr[idx] < alpha)]
+      idx      <- which(strata == st) # Protein indices 
+      idx_null <- idx[is_null[idx]] # Null proteins (true non-DA) 
+      idx_alt  <- idx[!is_null[idx]] # Alternative proteins (true DA) 
+      sig_st   <- idx[which(fdr[idx] < alpha)] # Significant proteins at FDR < alpha
 
       data.frame(
         Method    = m,
         Stratum   = st,
-        N_prot    = length(idx),
-        Frac_Sep  = mean(sep[idx], na.rm = TRUE),
-        Med_Disp  = median(disp[idx], na.rm = TRUE),
-        Frac_Bnd1 = mean(disp[idx] <= 1, na.rm = TRUE),
-        Frac_NA   = mean(is.na(res$p[idx])),
-        Type1_05  = mean(res$p[idx_null] < alpha, na.rm = TRUE),
-        Power_05  = if (length(idx_alt) > 0) mean(res$p[idx_alt] < alpha, na.rm = TRUE) else NA_real_,
-        FDP_FDR05 = if (length(sig_st) > 0) mean(is_null[sig_st]) else 0
+        N_prot    = length(idx), # Total proteins
+        Frac_Sep  = mean(sep[idx], na.rm = TRUE), # Fraction of separated proteins
+        Med_Disp  = median(disp[idx], na.rm = TRUE), # Median dispersion
+        Frac_Bnd1 = mean(disp[idx] <= 1, na.rm = TRUE), # Fraction with dispersion <= 1
+        Frac_NA   = mean(is.na(res$p[idx])),  # Fraction of missing p-values
+        Type1_05  = mean(res$p[idx_null] < alpha, na.rm = TRUE), # Empirical Type I error at alpha 0.05
+        Power_05  = if (length(idx_alt) > 0) mean(res$p[idx_alt] < alpha, na.rm = TRUE) else NA_real_, # Empirical power
+        FDP_FDR05 = if (length(sig_st) > 0) mean(is_null[sig_st]) else 0 # False discovery proportion
       )
     }))
   }))
