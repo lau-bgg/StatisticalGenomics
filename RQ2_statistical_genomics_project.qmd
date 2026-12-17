@@ -14,10 +14,42 @@ library("QFeatures")
 library("limma")
 library("dplyr")
 library("tidyr")
+library("lme4")
 ```
 
 
 ## Extended and new functions 
+
+```{r}
+# Simulated dataset with invariant peptides correction
+simulate_dataset_eff <- function(nProt, nPerGroup, npep, alpha, beta, sdPep, sdSample) {
+  x <- rep(0:1, each = nPerGroup) # Group indicator (0/1) per sample
+  nSamples <- length(x)
+  u <- rnorm(nSamples, 0, sdSample) # Sample-level random effects
+
+  y_eff <- matrix(0L, nrow = nProt, ncol = nSamples) # Filtered counts per protein/sample
+  n_eff <- integer(nProt) # Count of non-invariant peptides per protein
+  
+  # List to store the peptide detection matrix (one for each protein)
+  Z <- vector("list", nProt)
+
+  # Simulate binary peptide detections (z) across peptides and samples per protein
+  y <- t(sapply(seq_len(nProt), function(i) {
+    b <- rnorm(npep[i], 0, sdPep) # Peptide-level random effects
+    eta <- outer(alpha[i] + b, beta[i] * x + u, "+") # Log-odds matrix (peptides x samples)
+    z <- matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i]) # 0/1 detections
+    Z[[i]] <<- z # Store it in the list of matrixes
+
+    keep <- rowSums(z) > 0 & rowSums(z) < nSamples  # Drop all-0 or all-1 peptides
+    n_eff[i] <<- sum(keep)
+    y_eff[i, ] <<- colSums(z[keep, , drop = FALSE])
+
+    colSums(z) # Total detected peptides per sample for protein i
+  }))
+
+  list(y = y, n = npep, y_eff = y_eff, n_eff = n_eff, Z = Z, x = x, truth = beta != 0)
+}
+```
 
 ```{r}
 # Function to detect whether a protein is separated between conditions
@@ -102,29 +134,64 @@ test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_
 ```
 
 ```{r}
-# Simulated dataset with invariant peptides correction
-simulate_dataset_eff <- function(nProt, nPerGroup, npep, alpha, beta, sdPep, sdSample) {
-  x <- rep(0:1, each = nPerGroup) # Group indicator (0/1) per sample
-  nSamples <- length(x)
-  u <- rnorm(nSamples, 0, sdSample) # Sample-level random effects
-
-  y_eff <- matrix(0L, nrow = nProt, ncol = nSamples) # Filtered counts per protein/sample
-  n_eff <- integer(nProt) # Count of non-invariant peptides per protein
-
-  # Simulate binary peptide detections (z) across peptides and samples per protein
-  y <- t(sapply(seq_len(nProt), function(i) {
-    b <- rnorm(npep[i], 0, sdPep) # Peptide-level random effects
-    eta <- outer(alpha[i] + b, beta[i] * x + u, "+") # Log-odds matrix (peptides x samples)
-    z <- matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i]) # 0/1 detections
-
-    keep <- rowSums(z) > 0 & rowSums(z) < nSamples  # Drop all-0 or all-1 peptides
-    n_eff[i] <<- sum(keep)
-    y_eff[i, ] <<- colSums(z[keep, , drop = FALSE])
-
-    colSums(z) # Total detected peptides per sample for protein i
+# Extra function for the strecht goal
+# Fit a binomial glm in the peptide level (computationally more demanding)
+fit_peptide_glmer <- function(Z, x) {
+  nProt <- length(Z)     # Total number of proteins
+  nSamples <- length(x)  # Total number of samples across groups
+  
+  # Fit the model per protein and stack all result rows into one data.frame
+  do.call(rbind, lapply(seq_len(nProt), function(i) {
+    z <- Z[[i]]  # Binary detection matrix (peptides x samples) for protein i
+    
+    # Drop peptides that are all 0 or all 1 across samples (cause separation)
+    keep <- rowSums(z) > 0 & rowSums(z) < nSamples
+    
+    # Return NAs if no informative peptides remain for this protein
+    if (sum(keep) == 0) {
+      return(data.frame(est = NA_real_, se = NA_real_, df = NA_real_, t = NA_real_, p = NA_real_))
+    }
+    
+    # Keep only varying peptides; drop = FALSE preserves matrix structure for n = 1
+    z_use <- z[keep, , drop = FALSE]
+    npep_use <- nrow(z_use)  # Number of remaining peptides
+    
+    # Convert matrix to long format (one row per peptide and sample)
+    df_long <- data.frame(
+      D       = as.vector(z_use),                              # Binary detection indicator (0/1)
+      group   = rep(x, each = npep_use),                       # Group indicator repeated per peptide
+      peptide = factor(rep(seq_len(npep_use), times = nSamples)), # Peptide random-effect factor
+      sample  = factor(rep(seq_len(nSamples), each = npep_use))   # Sample random-effect factor
+    )
+    
+    # Include peptide random effect only when >= 2 varying peptides remain
+    form <- if (npep_use > 1) {
+      D ~ group + (1 | peptide) + (1 | sample)
+    } else {
+      D ~ group + (1 | sample)
+    }
+    
+    # Fit binomial GLMM and catch convergence/numerical errors
+    fit <- tryCatch(
+      suppressWarnings(glmer(form, data = df_long, family = binomial())),
+      error = function(e) NULL
+    )
+    
+    # Return NAs if model fitting failed
+    if (is.null(fit)) {
+      return(data.frame(est = NA_real_, se = NA_real_, df = NA_real_, t = NA_real_, p = NA_real_))
+    }
+    
+    # Extract group effect statistics in the same format as test_contrast_ext()
+    coefs <- summary(fit)$coefficients
+    data.frame(
+      est = coefs["group", "Estimate"],   # Log-odds estimate for group effect
+      se  = coefs["group", "Std. Error"], # Standard error of the estimate
+      df  = Inf,                          # Asymptotic z-test (no finite df in glmer)
+      t   = coefs["group", "z value"],    # Wald z-statistic
+      p   = coefs["group", "Pr(>|z|)"]   # Two-sided p-value
+    )
   }))
-
-  list(y = y, n = npep, y_eff = y_eff, n_eff = n_eff, x = x, truth = beta != 0)
 }
 ```
 
@@ -198,19 +265,33 @@ Fit the models.
 X <- model.matrix(~ sim$x)
 groups <- sim$x
 
+# Fit the different models and store computation time for each
 # Baseline fits 
-fits_base <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X, groups))
+t_fit_base <- system.time({
+  fits_base <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X, groups))
+})
 
 # CDR covariate (Cellular Detection Rate)
 cdr   <- colSums(sim$y) / sum(sim$n) # Peptides detected per sample / total of peptides detected in all samples
 X_cdr <- cbind(X, cdr = cdr)
-fits_cdr <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X_cdr, groups))
+t_fit_cdr <- system.time({
+  fits_cdr <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y[i, ], sim$n[i], X_cdr, groups))
+})
 
 # Effective trials
-fits_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$n_eff[i], X, groups))
+t_fit_eff <- system.time({
+  fits_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$n_eff[i], X, groups))
+})
 
 # Extra: effective trials and CDR covariate
-fits_cdr_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$n_eff[i], X_cdr, groups))
+t_fit_cdr_eff <- system.time({
+  fits_cdr_eff <- lapply(seq_len(n_prot), function(i) fit_ext(sim$y_eff[i, ], sim$n_eff[i], X_cdr, groups))
+})
+
+# Stretch goal: peptide-level binomial GLMM (returns contrast table directly)
+t_fit_peptide_glmm <- system.time({
+  res_peptide_glmer <- fit_peptide_glmer(sim$Z, sim$x)
+})
 ```
 
 Run contrasts.
@@ -229,8 +310,26 @@ res_list <- list(
   res_PearsonBnd = test_contrast_ext(fits_base, L = c(0, 1), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
   res_CDR = test_contrast_ext(fits_cdr, L = c(0, 1, 0), disp = "pearson", bound = TRUE,  exclude_sep = TRUE),
   res_EffTrials = test_contrast_ext(fits_eff, L = c(0, 1), disp = "pearson", bound = TRUE,  exclude_sep = TRUE),
-  res_EffTrialsCDR = test_contrast_ext(fits_cdr_eff, L = c(0, 1, 0), disp = "pearson", bound = TRUE, exclude_sep = TRUE)
+  res_EffTrialsCDR = test_contrast_ext(fits_cdr_eff, L = c(0, 1, 0), disp = "pearson", bound = TRUE, exclude_sep = TRUE),
+  res_GLMER = res_peptide_glmer
 )
+```
+
+Computational time comparison.
+
+```{r}
+time_summary <- data.frame(
+  model = c("Base", "CDR", "EffTrials", "EffTrials+CDR", "Peptide_GLMER"),
+  elapsed_time = c(
+    t_fit_base["elapsed"],
+    t_fit_cdr["elapsed"],
+    t_fit_eff["elapsed"],
+    t_fit_cdr_eff["elapsed"],
+    t_fit_peptide_glmm["elapsed"]
+  )
+)
+
+print(time_summary)
 ```
 
 
