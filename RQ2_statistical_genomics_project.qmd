@@ -15,6 +15,7 @@ library("limma")
 library("dplyr")
 library("tidyr")
 library("lme4")
+library("ggplot2")
 ```
 
 
@@ -196,80 +197,124 @@ fit_peptide_glmer <- function(Z, x) {
 ```
 
 ```{r}
-# Summarize estimation bias and spread on finite log-odds ratio estimates (for simulation data)
-summarize_estimation <- function(res_list, beta, effect) {
-  effect_levels <- c("null", "moderate", "on_off") # True effect categories
+build_eval <- function(reslist, fitslist, n, truth, effect = NULL,
+                       sparsity = NULL, beta = NULL, alpha = 0.05) {
+  do.call(rbind, lapply(names(reslist), function(m) {
+    r <- reslist[[m]]; f <- fitslist[[m]]
+    data.frame(
+      Method   = m,
+      prot     = seq_along(n),
+      n        = n,                              # n ORIGINAL, igual para todos los métodos
+      nstrat   = ifelse(n == 1, "n=1", "n>1"),
+      sparsity = if (is.null(sparsity)) NA else sparsity,
+      effect   = if (is.null(effect)) ifelse(truth, "alt", "null") else effect,
+      isnull   = !truth,
+      est = r$est, se = r$se, p = r$p,
+      beta = if (is.null(beta)) NA_real_ else beta,
+      fdr  = p.adjust(r$p, "BH"),                # BH global sobre todas las proteínas
+      atBound = is.infinite(r$df),
+      sep     = vapply(f, function(x) isTRUE(x$separated), logical(1)),
+      failed  = is.na(r$p),
+      disp    = vapply(f, function(x) if (is.null(x)) NA_real_ else x$dispersion, numeric(1))
+    )
+  }))
+}
+```
 
-  # Iterate over every method in res_list
-  do.call(rbind, lapply(names(res_list), function(m) {
-    est <- res_list[[m]]$est # Estimated log-odds ratios
-    ok  <- is.finite(est) # Exclude NA and infinite estimates
+```{r}
+summarise_eval <- function(df, by = c("Method"), alpha = 0.05) {
+  df %>% group_by(across(all_of(by))) %>% summarise(
+    Nprot    = n(),
+    Type1_05 = mean(p[isnull] < 0.05, na.rm = TRUE),
+    Type1_01 = mean(p[isnull] < 0.01, na.rm = TRUE),
+    Power_05 = if (any(!isnull)) mean(p[!isnull] < 0.05, na.rm = TRUE) else NA,
+    Bias     = mean((est - beta)[!isnull & is.finite(est) & !sep], na.rm = TRUE),
+    SD_est   = sd(est[!isnull & is.finite(est) & !sep], na.rm = TRUE),
+    FracBound = mean(atBound[!failed]),
+    FracSep   = mean(sep),
+    FracFail  = mean(failed),
+    MedDisp   = median(disp, na.rm = TRUE),
+    .groups = "drop")
+}
 
-    # Compute metrics separatedly for each effect class
-    do.call(rbind, lapply(effect_levels, function(ef) {
-      idx <- which(ok & effect == ef) # Valid indices for effect type
-      
-      # Prevent for zero rows
-      if (length(idx) == 0) {
-        return(data.frame(
-          Method = m, Effect = ef, N_finite = 0L,
-          Bias = NA_real_, SD = NA_real_, IQR = NA_real_
-        ))
-      }
-      err <- est[idx] - beta[idx] # Estimation error relative to truth; positive = overestimation, negative = underestimation
-      data.frame(
-        Method   = m,
-        Effect   = ef,
-        N_finite = length(idx),# Count of valid finite estimates 
-        Bias     = mean(err), # Mean bias (0 = unbiased)
-        SD       = sd(err),   # Standard deviation of error
-        IQR      = IQR(err)   # Interquartile range of error
-      )
+
+```
+
+```{r}
+power_fdr <- function(res_list, is_null, effect, strata = NULL, alpha = 0.05) {
+  # strata: optional vector (e.g. n == 1 vs n > 1); NULL = no stratification
+  if (is.null(strata)) strata <- rep("all", length(is_null))
+  eff_types <- setdiff(unique(effect[!is_null]), NA)   # e.g. "moderate", "onoff"
+
+  do.call(rbind, lapply(names(res_list), function(m) {   # loop over methods
+    p <- res_list[[m]]$p
+    do.call(rbind, lapply(eff_types, function(e) {       # loop over effect types
+      do.call(rbind, lapply(unique(strata), function(s) { # loop over strata
+        # keep nulls + one effect type, inside one stratum
+        keep <- (is_null | effect == e) & strata == s
+        pk <- p[keep]; nk <- is_null[keep]
+        fdr <- p.adjust(pk, method = "BH")               # BH recomputed on this subset
+        sig <- which(fdr < alpha)                        # discoveries at nominal FDR
+        data.frame(
+          Method      = m,
+          effect      = e,
+          stratum     = s,
+          N_null      = sum(nk),                           # nulls in the subset
+          N_alt       = sum(!nk),                          # true effects in the subset
+          Power_FDR   = mean(fdr[!nk] < alpha, na.rm = TRUE), # true effects detected
+          N_sig       = length(sig),                       # number of discoveries
+          FDP         = if (length(sig)) mean(nk[sig]) else 0, # false discoveries among them
+          Nominal_FDR = alpha                              # target to compare FDP with
+        )
+      }))
     }))
   }))
 }
 ```
 
 ```{r}
-# Function to evaluate test results distinguishing single-peptide (n = 1) vs multi-peptide (n > 1) proteins
-summarize_by_n1 <- function(res_list, fits_list, n_vec, is_null, alpha = 0.05) {
-  strata <- ifelse(n_vec == 1, "n = 1", "n > 1") # Split proteins by peptide count
+check_invariance <- function(y, n, groups, lv = levels(factor(groups)),
+                             disp = "pearson", bound = TRUE, exclude_sep = TRUE,
+                             priorCount = 0.1, tol = 1e-6) {
+  # y: proteins x samples counts; n: peptides per protein; groups: sample labels
+  # Contrast of interest is always lv[2] - lv[1] on the logit scale
+  groups <- factor(groups, levels = lv)
 
-  # Loop over each method name in res_list
-  do.call(rbind, lapply(names(res_list), function(m) {
-    res  <- res_list[[m]] # Contrast results for method m
-    fits <- fits_list[[m]] # Model fits for method m
-    fdr  <- p.adjust(res$p, method = "BH") # Benjamini-Hochberg adjusted p-values
-    sep  <- vapply(fits, function(f) isTRUE(f$separated), logical(1)) # Separation flag per protein
-    disp_col <- if (grepl("Baseline", m)) "dispersion" else "disp_pearson" # Dispersion metric by method
-    disp <- vapply(fits, function(f) if (is.null(f)) NA_real_ else f[[disp_col]], numeric(1))
+  # Three codings of the same two-group model
+  designs <- list(
+    treat_ref1 = model.matrix(~ groups),                                  # reference = lv[1]
+    treat_ref2 = model.matrix(~ factor(groups, levels = rev(lv))),        # reference = lv[2]
+    sum_coding = model.matrix(~ groups, contrasts.arg = list(groups = "contr.sum"))
+  )
 
-    # Compute summary metrics separately for "n = 1" and "n > 1"
-    do.call(rbind, lapply(c("n = 1", "n > 1"), function(st) {
-      idx      <- which(strata == st) # Protein indices 
-      idx_null <- idx[is_null[idx]] # Null proteins (true non-DA) 
-      idx_alt  <- idx[!is_null[idx]] # Alternative proteins (true DA) 
-      sig_st   <- idx[which(fdr[idx] < alpha)] # Significant proteins at FDR < alpha
+  res <- lapply(designs, function(X) {
+    # Contrast vector from design rows: mean(lv[2]) - mean(lv[1]) on the linear predictor
+    L <- X[which(groups == lv[2])[1], ] - X[which(groups == lv[1])[1], ]
+    fits <- lapply(seq_len(nrow(y)), function(i)
+      fit_ext(y[i, ], n[i], X, groups, priorCount))   # same fitter for every coding
+    test_contrast_ext(fits, L, disp = disp, bound = bound, exclude_sep = exclude_sep)
+  })
 
-      data.frame(
-        Method    = m,
-        Stratum   = st,
-        N_prot    = length(idx), # Total proteins
-        Frac_Sep  = mean(sep[idx], na.rm = TRUE), # Fraction of separated proteins
-        Med_Disp  = median(disp[idx], na.rm = TRUE), # Median dispersion
-        Frac_Bnd1 = mean(disp[idx] <= 1, na.rm = TRUE), # Fraction with dispersion <= 1
-        Frac_NA   = mean(is.na(res$p[idx])),  # Fraction of missing p-values
-        Type1_05  = mean(res$p[idx_null] < alpha, na.rm = TRUE), # Empirical Type I error at alpha 0.05
-        Power_05  = if (length(idx_alt) > 0) mean(res$p[idx_alt] < alpha, na.rm = TRUE) else NA_real_, # Empirical power
-        FDP_FDR05 = if (length(sig_st) > 0) mean(is_null[sig_st]) else 0 # False discovery proportion
-      )
-    }))
+  ref <- res$treat_ref1                                # compare everything to coding 1
+  out <- do.call(rbind, lapply(names(res)[-1], function(k) {
+    r <- res[[k]]
+    data.frame(
+      coding      = k,
+      max_diff_est = max(abs(r$est - ref$est), na.rm = TRUE),   # estimate
+      max_diff_se  = max(abs(r$se  - ref$se),  na.rm = TRUE),   # standard error
+      max_diff_p   = max(abs(r$p   - ref$p),   na.rm = TRUE),   # p-value
+      n_diff_prot  = sum(abs(r$p - ref$p) > tol, na.rm = TRUE), # proteins above tolerance
+      n_prot       = sum(!is.na(ref$p))
+    )
   }))
+  list(summary = out, results = res)                   # keep per-protein results too
 }
 ```
 
 
-## Comparison of the different fitters (5 cases)
+
+
+## Comparison of the different fitters 
 
 ### Simulated dataset
 
@@ -362,71 +407,7 @@ time_summary <- data.frame(
 
 print(time_summary)
 ```
-
-Estimation results comparison.
-
-```{r}
-# Compute estimation bias and spread across effect types on finite estimates
-est_summary <- summarize_estimation(
-  res_list = res_list,
-  beta     = beta,
-  effect   = effect
-)
-
-knitr::kable(est_summary, digits = 3, row.names = FALSE)
-```
-
-
-
-Null P-value Histograms.
-
-```{r}
-par(mfrow = c(2, 4))
-for (m in names(res_list)) {
-  hist(res_list[[m]]$p[is_null], breaks = 20, freq = FALSE,
-       main = m, xlab = "p-value (null)")
-  abline(h = 1, col = "red", lty = 2)
-}
-```
-
-Stratified Type I Error (by n and sparsity).
-
-```{r}
-type1_strat <- do.call(rbind, lapply(names(res_list), function(m) {
-  df <- data.frame(p = res_list[[m]]$p[is_null], n = n_pep[is_null], sparsity = sparsity[is_null])
-  out <- aggregate(p ~ n + sparsity, data = df, FUN = function(x) mean(x < 0.05, na.rm = TRUE))
-  names(out)[names(out) == "p"] <- "type1_05"
-  out$Method <- m
-  out
-}))
-
-# Example view for single-peptide proteins (n = 1)
-knitr::kable(subset(type1_strat, n == 1), digits = 3, row.names = FALSE)
-```
-
-Power and FDP.
-
-```{r}
-power_summary <- do.call(rbind, lapply(names(res_list), function(m) {
-  p   <- res_list[[m]]$p
-  fdr <- p.adjust(p, method = "BH")
-  fdp <- mean(is_null[which(fdr < 0.05)])
-
-  df <- data.frame(p = p[!is_null], fdr = fdr[!is_null], effect = effect[!is_null],
-                   n = n_pep[!is_null], sparsity = sparsity[!is_null])
-  out <- aggregate(cbind(Power_p05 = p < 0.05, Power_FDR05 = fdr < 0.05) ~ effect + n + sparsity, data = df, FUN = mean, na.rm = TRUE)
-  out$FDP_at_05 <- fdp
-  out$Method    <- m
-  out
-}))
-
-# Example view for moderate effects
-knitr::kable(head(subset(power_summary, effect == "moderate"), 15), digits = 3, row.names = FALSE)
-```
-
-Separation of cases n=1 and n>1.
-
-Now we try it with the simulation data.
+Evaluation of the results.
 
 ```{r}
 fits_sim_map <- list(
@@ -440,8 +421,66 @@ fits_sim_map <- list(
   res_GLMER = vector("list", n_prot)
 )
 
-n1_sim_summary <- summarize_by_n1(res_list, fits_sim_map, n_pep, is_null)
-knitr::kable(n1_sim_summary, digits = 3, row.names = FALSE)
+ev <- build_eval(res_list, fits_sim_map, npep, sim$truth, effect, sparsity, beta)
+ev$Method <- factor(ev$Method, levels = names(res_list))
+
+summarise_eval(ev)                                  # global
+summarise_eval(ev, c("Method","nstrat"))            # n=1 vs n>1
+summarise_eval(ev, c("Method","nstrat","sparsity")) # + sparsity
+summarise_eval(ev, c("Method","n"))                 # by exact n
+summarise_eval(filter(ev, effect != "onoff"), c("Method","nstrat"))
+```
+
+P-values distributions under the null stratified by number of peptides and sparsity.
+
+```{r}
+# Histograms of null p-values, by method (columns) and n stratum (rows)
+ggplot(filter(ev, isnull, !is.na(p)), aes(p)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 20,
+                 boundary = 0, fill = "steelblue", colour = "white") +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2) +  # uniform = ideal
+  facet_grid(nstrat ~ Method) +
+  labs(x = "p-value (null proteins)", y = "Density")
+```
+
+```{r}
+# Same, stratified by sparsity
+ggplot(filter(ev, isnull, !is.na(p)), aes(p)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 20,
+                 boundary = 0, fill = "steelblue", colour = "white") +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
+  facet_grid(sparsity ~ Method) +
+  labs(x = "p-value (null proteins)", y = "Density")
+```
+
+Power and FDR.
+
+```{r}
+# Global (no strata)
+pf_all <- power_fdr(res_list, is_null, effect)
+
+# Split n = 1 vs n > 1
+pf_n1 <- power_fdr(res_list, is_null, effect,
+                   strata = ifelse(n_pep == 1, "n=1", "n>1"))
+
+# Keep the method order of res_list
+pf_n1$Method <- factor(pf_n1$Method, levels = names(res_list))
+pf_n1 <- pf_n1[order(pf_n1$Method), ]
+
+knitr::kable(pf_n1, digits = 3, row.names = FALSE)
+```
+
+Check invariance. 
+
+```{r}
+inv <- check_invariance(sim$y, sim$n, groups = sim$x)
+knitr::kable(inv$summary, digits = 8, row.names = FALSE)
+```
+
+```{r}
+inv_base <- check_invariance(sim$y, sim$n, sim$x,
+                             disp = "deviance", bound = TRUE, exclude_sep = FALSE)
+knitr::kable(inv_base$summary, digits = 8, row.names = FALSE)
 ```
 
 
