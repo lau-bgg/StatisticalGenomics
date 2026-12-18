@@ -504,12 +504,22 @@ auc_eval(ev, c("Method", "sparsity"))
 P-values distributions under the null stratified by number of peptides and sparsity.
 
 ```{r}
+# Null p-values, all null proteins together, one panel per method
+ggplot(filter(ev, isnull, !is.na(p)), aes(p)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 20, boundary = 0,
+                 fill = "steelblue", colour = "white") +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2) +    # uniform = ideal
+  facet_wrap(~ Method, nrow = 2) +
+  labs(x = "p-value (null proteins)", y = "Density")
+```
+
+```{r}
 # Histograms of null p-values, by method (columns) and n stratum (rows)
 ggplot(filter(ev, isnull, !is.na(p)), aes(p)) +
-  geom_histogram(aes(y = after_stat(density)), bins = 20,
+  geom_histogram(aes(y = after_stat(density)), bins = 10,
                  boundary = 0, fill = "steelblue", colour = "white") +
   geom_hline(yintercept = 1, colour = "red", linetype = 2) +  # uniform = ideal
-  facet_grid(nstrat ~ Method) +
+  facet_grid(nbin ~ Method) +
   labs(x = "p-value (null proteins)", y = "Density")
 ```
 
