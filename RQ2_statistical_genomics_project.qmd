@@ -234,7 +234,7 @@ summarise_eval <- function(df, by = "Method") {
   df %>%
     dplyr::mutate(
       err = est - beta,                                                    # estimation error
-      use_est = !isnull & is.finite(est) & !dplyr::coalesce(sep, FALSE)    # usable estimates
+      use_est = !isnull & is.finite(est)                                   # usable estimates
     ) %>%
     dplyr::group_by(dplyr::across(dplyr::all_of(by))) %>%
     dplyr::summarise(
@@ -257,6 +257,30 @@ summarise_eval <- function(df, by = "Method") {
     )
 }
 ```
+
+```{r}
+auc_eval <- function(df, by = "Method") {
+  # Why: AUC measures how well p-values rank true effects ahead of null proteins.
+  # It does not depend on any threshold or on the scale of the estimates, so it
+  # can compare methods that estimate different quantities.
+  # AUC = probability that a random true-effect protein has a smaller p-value
+  # than a random null one (1 = perfect ranking, 0.5 = random).
+
+  df %>%
+    dplyr::filter(!is.na(p)) %>%                                  # keep proteins with a p-value
+    dplyr::group_by(dplyr::across(dplyr::all_of(by))) %>%         # one AUC per group
+    dplyr::summarise(
+      N_null = sum(isnull), N_alt = sum(!isnull),                 # group sizes
+      AUC = if (N_null > 0 && N_alt > 0) {                        # needs both classes
+        r <- rank(p)                                              # rank p-values (smallest = 1)
+        # Mann-Whitney U of the nulls = rank sum - minimum possible rank sum;
+        # dividing by the number of (null, true) pairs gives the AUC
+        (sum(r[isnull]) - N_null * (N_null + 1) / 2) / (N_null * N_alt)
+      } else NA_real_,
+      .groups = "drop")
+}
+```
+
 
 ```{r}
 power_fdr <- function(res_list, is_null, effect, strata = NULL, alpha = 0.05) {
@@ -464,6 +488,18 @@ summarise_eval(ev, c("Method", "nbin"))         # by number of peptides (exact n
 summarise_eval(ev, c("Method", "sparsity"))     # by sparsity
 summarise_eval(ev, c("Method", "nstrat"))       # coarse summary: n=1 vs n>1
 ```
+
+AUC evaluation through U of Mann-Whitney when they use different quantities or scale for the bias and spread log odds ratio.
+
+```{r}
+# Global AUC per method
+auc_eval(ev)
+
+# By number of peptides (exact n) and by sparsity
+auc_eval(ev, c("Method", "nbin"))
+auc_eval(ev, c("Method", "sparsity"))
+```
+
 
 P-values distributions under the null stratified by number of peptides and sparsity.
 
