@@ -9,7 +9,7 @@ editor: visual
 
 ```{r}
 # Run to install not installed packages.
-libs = c("msqrob2","QFeatures","limma","arm","brglm2", "logistf","lme4")
+libs = c("msqrob2","QFeatures","limma","arm","brglm2", "logistf","lme4","dplyr")
 
 if (!requireNamespace("BiocManager", quietly = TRUE)) {
   install.packages("BiocManager")
@@ -42,5 +42,383 @@ for (lib in libs){
 Here we create all the functions that will be used during the main loop to compare all the fits.
 
 ```{r}
+# SIMULATE DATASET:
+# This function has been slightly modified to include in the output the invariant peptides, will be used to analyze dispersion.
 
+# Simulated dataset with invariant peptides correction
+simulate_dataset_eff <- function(nProt, nPerGroup, npep, alpha, beta, sdPep, sdSample) {
+  x <- rep(0:1, each = nPerGroup) # Group indicator (0/1) per sample
+  nSamples <- length(x)
+  u <- rnorm(nSamples, 0, sdSample) # Sample-level random effects
+  
+  y_eff <- matrix(0L, nrow = nProt, ncol = nSamples) # Filtered counts per protein/sample
+  n_eff <- integer(nProt) # Count of non-invariant peptides per protein
+  
+  # List to store the peptide detection matrix (one for each protein)
+  Z <- vector("list", nProt)
+  
+  # Simulate binary peptide detections (z) across peptides and samples per protein
+  y <- t(sapply(seq_len(nProt), function(i) {
+    b <- rnorm(npep[i], 0, sdPep) # Peptide-level random effects
+    eta <- outer(alpha[i] + b, beta[i] * x + u, "+") # Log-odds matrix (peptides x samples)
+    z <- matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i]) # 0/1 detections
+    Z[[i]] <<- z # Store it in the list of matrixes
+    
+    keep <- rowSums(z) > 0 & rowSums(z) < nSamples  # Drop all-0 or all-1 peptides
+    n_eff[i] <<- sum(keep)
+    y_eff[i, ] <<- colSums(z[keep, , drop = FALSE])
+    
+    colSums(z) # Total detected peptides per sample for protein i
+  }))
+  
+  list(y = y, n = npep, y_eff = y_eff, n_eff = n_eff, Z = Z, x = x, truth = beta != 0)
+}
+```
+
+```{r}
+# Function to detect whether a protein is separated between conditions
+# (all zero or all n within a group)
+# Returns a TRUE or FALSE value
+detect_separation <- function(y, n, groups) {
+  n_vec <- rep(n, length(y)) # Match n to each sample
+  levels  <- unique(groups)
+  if (length(levels) < 2) return(FALSE) # Need >= 2 groups to separate
+  
+  # TRUE if any group has all 0s or all n detections
+  any(vapply(levels, function(g) {
+    idx <- which(groups == g)
+    length(idx) > 0 && (all(y[idx] == 0) || all(y[idx] == n_vec[idx]))
+  }, logical(1)))
+}
+```
+
+```{r}
+## This function is equivalent to fit_baseline(), it fits the GLM 
+# but keeping info about if the protein is separated or not
+# Also it includes both deviance-based and Pearson dispersions
+fit_ext <- function(y, n, X, groups, priorCount = 0.1) {
+  if (n <= 0) return(NULL) # Skip if there are no peptides for that protein
+  # Fit binomial GLM with priorCount added 
+  f <- suppressWarnings(
+    glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
+  )
+  W <- f$weights # Observation weights from the fit
+  list(
+    coef = f$coefficients,
+    vcov = solve(crossprod(X * sqrt(W))), # Unscaled (X'WX)^-1
+    dispersion = f$deviance / f$df.residual, # deviance-based dispersion            
+    disp_pearson = sum(f$residuals^2 * W) / f$df.residual,  # Pearson based dispersion
+    df = f$df.residual, # Residual degrees of freedom
+    separated = detect_separation(y, n, groups) # Group separation check
+  )
+}
+```
+
+```{r}
+## This function is a slightly extended version of test_contrast()
+# It moderate dispersions with empirical Bayes and run contrast t-tests across proteins, also consider dispersion type, and the possibility to exclude separated
+test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_sep = FALSE) {
+  # Pick deviance or Pearson dispersion column name
+  disp_type <- if (disp == "deviance") "dispersion" else if (disp == "pearson") "disp_pearson"
+  disp <- vapply(fits, function(f) if (is.null(f)) NA_real_ else f[[disp_type]], numeric(1))
+  df   <- vapply(fits, function(f) if (is.null(f)) 0         else f[["df"]],      numeric(1))
+  
+  # Keep proteins with valid finite dispersion and positive df
+  ok <- is.finite(disp) & df > 0
+  
+  # Estimate EB prior either excluding separated proteins or using all valid fits
+  if (exclude_sep) {
+    separated <- vapply(fits, function(f) isTRUE(f$separated), logical(1))
+    ok_prior <- ok & !separated
+    sq <- limma::squeezeVar(disp[ok_prior], df[ok_prior], legacy = FALSE)
+  } else {
+    sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
+  }
+  
+  # Compute posterior dispersion and posterior degrees of freedom
+  vpost <- dfpost <- rep(NA_real_, length(fits))
+  if (is.infinite(sq$df.prior)) {
+    vpost[ok] <- sq$var.prior
+  } else {
+    vpost[ok] <- (sq$df.prior * sq$var.prior + df[ok] * disp[ok]) /
+      (sq$df.prior + df[ok])
+  }
+  
+  # Bound posterior dispersion at 1 and set df to Inf when bounded
+  dfpost[ok] <- sq$df.prior + df[ok]
+  if (bound) {
+    hit <- which(vpost < 1)
+    vpost[hit] <- 1; dfpost[hit] <- Inf
+  }
+  
+  # Compute contrast estimate, moderated SE, t-statistic, and two-sided p-value
+  est <- vapply(fits, function(f) if (is.null(f)) NA_real_ else sum(L * f$coef), numeric(1))
+  se <- sqrt(vapply(fits, function(f) if (is.null(f$vcov)) NA_real_ else as.numeric(t(L) %*% f$vcov %*% L), numeric(1))) * sqrt(vpost)
+  t <- est / se
+  data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
+}
+```
+
+```{r}
+# Extra function for the strecht goal
+# Fit a binomial glm in the peptide level (computationally more demanding)
+fit_peptide_glmer <- function(Z, x) {
+  nProt <- length(Z)     # Total number of proteins
+  nSamples <- length(x)  # Total number of samples across groups
+  
+  # Fit the model per protein and stack all result rows into one data.frame
+  do.call(rbind, lapply(seq_len(nProt), function(i) {
+    z <- Z[[i]]  # Binary detection matrix (peptides x samples) for protein i
+    
+    # Drop peptides that are all 0 or all 1 across samples (cause separation)
+    keep <- rowSums(z) > 0 & rowSums(z) < nSamples
+    
+    # Return NAs if no informative peptides remain for this protein
+    if (sum(keep) == 0) {
+      return(data.frame(est = NA_real_, se = NA_real_, df = NA_real_, t = NA_real_, p = NA_real_))
+    }
+    
+    # Keep only varying peptides; drop = FALSE preserves matrix structure for n = 1
+    z_use <- z[keep, , drop = FALSE]
+    npep_use <- nrow(z_use)  # Number of remaining peptides
+    
+    # Convert matrix to long format (one row per peptide and sample)
+    df_long <- data.frame(
+      D       = as.vector(z_use),                              # Binary detection indicator (0/1)
+      group   = rep(x, each = npep_use),                       # Group indicator repeated per peptide
+      peptide = factor(rep(seq_len(npep_use), times = nSamples)), # Peptide random-effect factor
+      sample  = factor(rep(seq_len(nSamples), each = npep_use))   # Sample random-effect factor
+    )
+    
+    # Include peptide random effect only when >= 2 varying peptides remain
+    form <- if (npep_use > 1) {
+      D ~ group + (1 | peptide) + (1 | sample)
+    } else {
+      D ~ group + (1 | sample)
+    }
+    
+    # Fit binomial GLMM and catch convergence/numerical errors
+    fit <- tryCatch(
+      suppressWarnings(glmer(form, data = df_long, family = binomial())),
+      error = function(e) NULL
+    )
+    
+    # Return NAs if model fitting failed
+    if (is.null(fit)) {
+      return(data.frame(est = NA_real_, se = NA_real_, df = NA_real_, t = NA_real_, p = NA_real_))
+    }
+    
+    # Extract group effect statistics in the same format as test_contrast_ext()
+    coefs <- summary(fit)$coefficients
+    data.frame(
+      est = coefs["group", "Estimate"],   # Log-odds estimate for group effect
+      se  = coefs["group", "Std. Error"], # Standard error of the estimate
+      df  = Inf,                          # Asymptotic z-test (no finite df in glmer)
+      t   = coefs["group", "z value"],    # Wald z-statistic
+      p   = coefs["group", "Pr(>|z|)"]   # Two-sided p-value
+    )
+  }))
+}
+```
+
+```{r}
+build_eval <- function(reslist, fitslist, n, truth, effect = NULL,
+                       sparsity = NULL, beta = NULL, alpha = 0.05) {
+  do.call(rbind, lapply(names(reslist), function(m) {
+    r <- reslist[[m]]; f <- fitslist[[m]]
+    data.frame(
+      Method   = m,
+      prot     = seq_along(n),
+      n        = n,          # Original n, same for all methods.
+      nstrat   = ifelse(n == 1, "n=1", "n>1"),
+      sparsity = if (is.null(sparsity)) NA else sparsity,
+      effect   = if (is.null(effect)) ifelse(truth, "alt", "null") else effect,
+      isnull   = !truth,
+      est = r$est, se = r$se, p = r$p,
+      beta = if (is.null(beta)) NA_real_ else beta,
+      fdr  = p.adjust(r$p, "BH"),     # BH global for all proteins.
+      atBound = is.infinite(r$df),
+      sep     = vapply(f, function(x) isTRUE(x$separated), logical(1)),
+      failed  = is.na(r$p),
+      disp    = vapply(f, function(x) if (is.null(x)) NA_real_ else x$dispersion, numeric(1))
+    )
+  }))
+}
+```
+
+```{r}
+summarise_eval <- function(df, by = c("Method"), alpha = 0.05) {
+  df %>% group_by(across(all_of(by))) %>% summarise(
+    Nprot    = n(),
+    Type1_05 = mean(p[isnull] < 0.05, na.rm = TRUE),
+    Type1_01 = mean(p[isnull] < 0.01, na.rm = TRUE),
+    Power_05 = if (any(!isnull)) mean(p[!isnull] < 0.05, na.rm = TRUE) else NA,
+    Bias     = mean((est - beta)[!isnull & is.finite(est) & !sep], na.rm = TRUE),
+    SD_est   = sd(est[!isnull & is.finite(est) & !sep], na.rm = TRUE),
+    FracBound = mean(atBound[!failed]),
+    FracSep   = mean(sep),
+    FracFail  = mean(failed),
+    MedDisp   = median(disp, na.rm = TRUE),
+    .groups = "drop")
+}
+```
+
+```{r}
+power_fdr <- function(res_list, is_null, effect, strata = NULL, alpha = 0.05) {
+  # strata: optional vector (e.g. n == 1 vs n > 1); NULL = no stratification
+  if (is.null(strata)) strata <- rep("all", length(is_null))
+  eff_types <- setdiff(unique(effect[!is_null]), NA)   # e.g. "moderate", "onoff"
+  
+  do.call(rbind, lapply(names(res_list), function(m) {   # loop over methods
+    p <- res_list[[m]]$p
+    do.call(rbind, lapply(eff_types, function(e) {       # loop over effect types
+      do.call(rbind, lapply(unique(strata), function(s) { # loop over strata
+        # keep nulls + one effect type, inside one stratum
+        keep <- (is_null | effect == e) & strata == s
+        pk <- p[keep]; nk <- is_null[keep]
+        fdr <- p.adjust(pk, method = "BH")  # BH recomputed on this subset
+        sig <- which(fdr < alpha)           # discoveries at nominal FDR
+        data.frame(
+          Method      = m,
+          effect      = e,
+          stratum     = s,
+          N_null      = sum(nk),          # nulls in the subset
+          N_alt       = sum(!nk),         # true effects in the subset
+          Power_FDR   = mean(fdr[!nk] < alpha, na.rm = TRUE), # true effects detected
+          N_sig       = length(sig),     # number of discoveries
+          FDP         = if (length(sig)) mean(nk[sig]) else 0, # false discoveries among them
+          Nominal_FDR = alpha   # target to compare FDP with
+        )
+      }))
+    }))
+  }))
+}
+```
+
+```{r}
+check_invariance <- function(y, n, groups, lv = levels(factor(groups)),
+                             disp = "pearson", bound = TRUE, exclude_sep = TRUE,
+                             priorCount = 0.1, tol = 1e-6) {
+  # y: proteins x samples counts; n: peptides per protein; groups: sample labels
+  # Contrast of interest is always lv[2] - lv[1] on the logit scale
+  groups <- factor(groups, levels = lv)
+  
+  # Three codings of the same two-group model
+  designs <- list(
+    treat_ref1 = model.matrix(~ groups),                                  # reference = lv[1]
+    treat_ref2 = model.matrix(~ factor(groups, levels = rev(lv))),        # reference = lv[2]
+    sum_coding = model.matrix(~ groups, contrasts.arg = list(groups = "contr.sum"))
+  )
+  
+  res <- lapply(designs, function(X) {
+    # Contrast vector from design rows: mean(lv[2]) - mean(lv[1]) on the linear predictor
+    L <- X[which(groups == lv[2])[1], ] - X[which(groups == lv[1])[1], ]
+    fits <- lapply(seq_len(nrow(y)), function(i)
+      fit_ext(y[i, ], n[i], X, groups, priorCount))   # same fitter for every coding
+    test_contrast_ext(fits, L, disp = disp, bound = bound, exclude_sep = exclude_sep)
+  })
+  
+  ref <- res$treat_ref1    # compare everything to coding 1
+  out <- do.call(rbind, lapply(names(res)[-1], function(k) {
+    r <- res[[k]]
+    data.frame(
+      coding      = k,
+      max_diff_est = max(abs(r$est - ref$est), na.rm = TRUE),   # estimate
+      max_diff_se  = max(abs(r$se  - ref$se),  na.rm = TRUE),   # standard error
+      max_diff_p   = max(abs(r$p   - ref$p),   na.rm = TRUE),   # p-value
+      n_diff_prot  = sum(abs(r$p - ref$p) > tol, na.rm = TRUE), # proteins above tolerance
+      n_prot       = sum(!is.na(ref$p))
+    )
+  }))
+  list(summary = out, results = res)    # keep per-protein results too
+}
+```
+
+```{r}
+# Per-protein dispersion + candidate drivers. Z = list of peptide x sample 0/1 matrices
+protein_diagnostics <- function(y, n, Z, X, groups) {
+  fits <- lapply(seq_len(nrow(y)), function(i) fit_ext(y[i, ], n[i], X, groups))
+  data.frame(
+    prot        = seq_len(nrow(y)),
+    n           = n,
+    disp_dev    = vapply(fits, function(f) if (is.null(f)) NA_real_ else f$dispersion,   numeric(1)),
+    disp_pear   = vapply(fits, function(f) if (is.null(f)) NA_real_ else f$disp_pearson, numeric(1)),
+    sep         = vapply(fits, function(f) isTRUE(f$separated), logical(1)),
+    # share of peptides detected in ALL samples (they add trials but no variance)
+    frac_always = vapply(Z, function(z) mean(rowSums(z) == ncol(z)), numeric(1)),
+    # peptide heterogeneity: spread of per-peptide detection rates within the protein
+    pep_het     = vapply(Z, function(z) if (nrow(z) > 1) sd(rowMeans(z)) else NA_real_, numeric(1))
+  )
+}
+```
+
+## Create simulated dataset
+
+```{r}
+numProts = 2000
+numPerGroup = 5
+seed = 2004
+# Generate values for beta:
+
+set.seed(seed)
+# 70% null effect, 15% moderate effect, 15% on_off proteins
+effect = sample(c("null", "moderate", "on_off"), size = numProts,
+                 replace = TRUE, prob = c(0.7, 0.15, 0.15))
+
+# Declare beta_values for each effect
+beta_values = c(null = 0, moderate = 1.5, on_off = 7)
+# Create the beta list, but also randomly choose negative and positive effects (direction)
+betas = unname(beta_values[effect]) * sample(c(-1, 1), numProts, replace = TRUE)
+
+
+
+base_parameters = list(
+  numProts = numProts, #total 2000 proteins
+  numPerGroup = numPerGroup, # 5 samples per condition
+  random_seed = seed,
+  n_pep = rep(c(1, 2, 5, 10, 30), length.out = numProts),
+  alpha = runif(numProts, -2.5, 2.5),
+  beta = betas,
+  effect = effect
+)
+
+scenarios = list(
+  binomial = list(sdPep = 0, sdSample = 0,
+                  description = "Reference, dispersion ~ 1"),
+  underdispersion = list(sdPep = 3, sdSample = 0,
+                         description = "underdispersion caused by high sdPep"),
+  overdispersion = list(sdPep = 0, sdSample = 1,
+                        description = "Overdispersion caused by high sdSample"),
+  mixed    = list(sdPep = 1, sdSample = 0.5,
+                  description = "Mixed effects, both sdPep and sdSample != 0")
+)
+
+```
+
+```{r}
+# Simulate all scenarios.
+simulated_list = lapply(names(scenarios), function(name) {
+
+  full_parameters = c(base_parameters, scenarios[[name]], list(scenario = name))
+  
+  set.seed(full_parameters$random_seed) # Same seed for all simulations
+  data = simulate_dataset_eff(nProt = full_parameters$numProts, 
+                              nPerGroup = full_parameters$numPerGroup, 
+                              npep = full_parameters$n_pep, 
+                              alpha = full_parameters$alpha, 
+                              beta = full_parameters$beta, 
+                              sdPep = full_parameters$sdPep, 
+                              sdSample = full_parameters$sdSample)
+  
+  result = list(parameters = full_parameters, data = data)
+  result
+})
+names(simulated_list) = names(scenarios)
+
+
+saveRDS(simulated_list, "all_datasets_list.rds")
+```
+
+```{r}
+all_datasets_list = readRDS("all_datasets_list.rds")
 ```
