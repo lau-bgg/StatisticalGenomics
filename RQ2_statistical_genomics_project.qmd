@@ -198,46 +198,64 @@ fit_peptide_glmer <- function(Z, x) {
 
 ```{r}
 build_eval <- function(reslist, fitslist, n, truth, effect = NULL,
-                       sparsity = NULL, beta = NULL, alpha = 0.05) {
+                       sparsity = NULL, beta = NULL, n_breaks = NULL) {
+  # Stratum of n: exact values or bins built from n_breaks
+  nbin <- if (is.null(n_breaks)) factor(n) else cut(n, breaks = n_breaks, include.lowest = TRUE)
+
+  # One block of rows per method, stacked into one long table
   do.call(rbind, lapply(names(reslist), function(m) {
     r <- reslist[[m]]; f <- fitslist[[m]]
+    # FALSE for methods without GLM fit objects (e.g. GLMER)
+    has_fit <- !is.null(f) && !all(vapply(f, is.null, logical(1)))
+
     data.frame(
-      Method   = m,
-      prot     = seq_along(n),
-      n        = n,                              # n ORIGINAL, igual para todos los métodos
+      Method = m, prot = seq_along(n), n = n, nbin = nbin,
       nstrat   = ifelse(n == 1, "n=1", "n>1"),
       sparsity = if (is.null(sparsity)) NA else sparsity,
       effect   = if (is.null(effect)) ifelse(truth, "alt", "null") else effect,
       isnull   = !truth,
-      est = r$est, se = r$se, p = r$p,
+      est = r$est, se = r$se, p = r$p, df = r$df,
       beta = if (is.null(beta)) NA_real_ else beta,
-      fdr  = p.adjust(r$p, "BH"),                # BH global sobre todas las proteínas
-      atBound = is.infinite(r$df),
-      sep     = vapply(f, function(x) isTRUE(x$separated), logical(1)),
-      failed  = is.na(r$p),
-      disp    = vapply(f, function(x) if (is.null(x)) NA_real_ else x$dispersion, numeric(1))
+      failed  = is.na(r$p),                                        # no p-value
+      removed = if (has_fit) vapply(f, is.null, logical(1)) else NA,  # no fit (filtered)
+      atBound = if (has_fit) is.infinite(r$df) else NA,            # dispersion at bound
+      sep = if (has_fit) vapply(f, function(x) if (is.null(x)) NA else isTRUE(x$separated), logical(1)) else NA,
+      disp_dev  = if (has_fit) vapply(f, function(x) if (is.null(x)) NA_real_ else x$dispersion,   numeric(1)) else NA_real_,
+      disp_pear = if (has_fit) vapply(f, function(x) if (is.null(x)) NA_real_ else x$disp_pearson, numeric(1)) else NA_real_
     )
   }))
 }
 ```
 
 ```{r}
-summarise_eval <- function(df, by = c("Method"), alpha = 0.05) {
-  df %>% group_by(across(all_of(by))) %>% summarise(
-    Nprot    = n(),
-    Type1_05 = mean(p[isnull] < 0.05, na.rm = TRUE),
-    Type1_01 = mean(p[isnull] < 0.01, na.rm = TRUE),
-    Power_05 = if (any(!isnull)) mean(p[!isnull] < 0.05, na.rm = TRUE) else NA,
-    Bias     = mean((est - beta)[!isnull & is.finite(est) & !sep], na.rm = TRUE),
-    SD_est   = sd(est[!isnull & is.finite(est) & !sep], na.rm = TRUE),
-    FracBound = mean(atBound[!failed]),
-    FracSep   = mean(sep),
-    FracFail  = mean(failed),
-    MedDisp   = median(disp, na.rm = TRUE),
-    .groups = "drop")
+summarise_eval <- function(df, by = "Method") {
+  fm <- function(x) if (all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)  
+
+  df %>%
+    dplyr::mutate(
+      err = est - beta,                                                    # estimation error
+      use_est = !isnull & is.finite(est) & !dplyr::coalesce(sep, FALSE)    # usable estimates
+    ) %>%
+    dplyr::group_by(dplyr::across(dplyr::all_of(by))) %>%
+    dplyr::summarise(
+      Nprot = dplyr::n(), N_null = sum(isnull), N_alt = sum(!isnull),      # group sizes
+      Type1_05 = mean(p[isnull] < 0.05, na.rm = TRUE),                     # type I error
+      Type1_01 = mean(p[isnull] < 0.01, na.rm = TRUE),
+      Power_05 = if (any(!isnull)) mean(p[!isnull] < 0.05, na.rm = TRUE) else NA_real_,
+      N_est    = sum(use_est),                                             # estimation
+      FracExcl = if (any(!isnull)) mean(!use_est[!isnull]) else NA_real_,
+      Bias     = mean(err[use_est], na.rm = TRUE),
+      SD_err   = sd(err[use_est], na.rm = TRUE),
+      FracBound = fm(atBound[!failed]),                                    # diagnostics
+      FracSep   = fm(sep),
+      FracNoP     = mean(failed),                                          # all without p-value
+      FracRemoved = fm(removed),                                           # removed by filter
+      FracFail    = mean(failed & !dplyr::coalesce(removed, FALSE)),       # fit tried, failed
+      MedDisp_dev  = median(disp_dev,  na.rm = TRUE),
+      MedDisp_pear = median(disp_pear, na.rm = TRUE),
+      .groups = "drop"
+    )
 }
-
-
 ```
 
 ```{r}
@@ -441,11 +459,10 @@ fits_sim_map <- list(
 ev <- build_eval(res_list, fits_sim_map, npep, sim$truth, effect, sparsity, beta)
 ev$Method <- factor(ev$Method, levels = names(res_list))
 
-summarise_eval(ev)                                  # global
-summarise_eval(ev, c("Method","nstrat"))            # n=1 vs n>1
-summarise_eval(ev, c("Method","nstrat","sparsity")) # + sparsity
-summarise_eval(ev, c("Method","n"))                 # by exact n
-summarise_eval(filter(ev, effect != "onoff"), c("Method","nstrat"))
+summarise_eval(ev)                              # global
+summarise_eval(ev, c("Method", "nbin"))         # by number of peptides (exact n)
+summarise_eval(ev, c("Method", "sparsity"))     # by sparsity
+summarise_eval(ev, c("Method", "nstrat"))       # coarse summary: n=1 vs n>1
 ```
 
 P-values distributions under the null stratified by number of peptides and sparsity.
@@ -810,13 +827,7 @@ summarise_eval(filter(ev_pe, common), c("Method", "nstrat"))
 Power and FDR.
 
 ```{r}
-# Power and achieved FDP at nominal 5% FDR (one effect type: spike)
-pf_pe_all <- power_fdr(res_pe_list, is_null_pe, effect_pe)
-pf_pe_n1  <- power_fdr(res_pe_list, is_null_pe, effect_pe, strata = strata_pe)
 
-pf_pe_n1$Method <- factor(pf_pe_n1$Method, levels = names(res_pe_list))
-pf_pe_n1 <- pf_pe_n1[order(pf_pe_n1$Method), ]
-knitr::kable(pf_pe_n1, digits = 3, row.names = FALSE)
 ```
 
 
