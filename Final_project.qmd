@@ -1,0 +1,1043 @@
+---
+title: "Final Report"
+format: html
+author: Laura Barreales Gómez, Nerea Barrio Cabezas, Sara Lévano Fraguas and Jaime Salama García
+editor: visual
+---
+
+# Statical Genomics' project
+
+In a proteomics context, this projects evaluates how to model the "count component" of the hurdle model in `msqrob2`. This model is the number of peptides detected per protein in each sample. Currently this method fits a logistic binomial bwith a pseudo-count parameter (`priorCount = 0.1` ), estimates a dispersion per protein and moderates it using empirical Bayes (bounding the moderated dispersion from below to 1). Finally, it uses a Wald test for the contrast. However this approach has two main drawbacks:
+
+1.  Separation. When a protein is detected in all the samples of a group but in any of the other group has an infinite maximum likelihood estimate. This is handled with the `priorCount` yet the results are to dependent on its value
+2.  Dispersion. The peptide data can have a dispersion below than the expected by the binomial because the peptides can differ in detectability, but it can also have a dispersion greater than the expected. Bounding the dispersion to 1 can make the tests too conservative and not bounding it to 1, too liberal.
+
+Consequently, this project is organised in three research questions:
+
+1.  Comparing how to handle separation using `bayesglm` with Cauchy's priors and Firth's regression, Wald tests and Likelihood Ratio Tests against the current hurdle approach of `msqrob2`.
+2.  Analysing what is causing over and underdispersion and comparing different variance models in order to find one that gives calibrated tests.
+3.  Searching for methods seen during this course that could be applied to this project
+
+To do so, simulated data where ground truth is known and real datasets will be used.
+
+## Libraries
+
+```{r}
+# Run to install not installed packages.
+libs = c("msqrob2","QFeatures","limma","arm","brglm2", "logistf","lme4")
+
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager")
+}
+
+# Check what is not installed
+not_installed <- libs[!libs %in% rownames(installed.packages())]
+
+# Installing
+if (length(not_installed) > 0) {
+  message("Installing: ", paste(not_installed, collapse = ", "))
+  BiocManager::install(not_installed, ask = FALSE, update = FALSE)
+} else {
+  message("Already installed every package")
+}
+```
+
+```{r}
+for (lib in libs){
+  # Load every package in libs vector.
+  library(lib,character.only = TRUE, quietly = TRUE) 
+  cat(sprintf("Package %s loaded!\n",lib))
+}
+```
+
+## Functions for the common interface
+
+`fit_baseline` is the equivalent to `msqrobGlm()`
+
+`test_contrast` is the harness function. Takes the fitting of every protein , moderates their dispersions with `squeezeVar` (forces it to not be lower than 1 if `bound = 1`). Then it calculates for each protein the contrast and obtains the statistic, its standard error, its p-value and the degrees of freedom. This acts as a common interface to evaluate the different fitters. However, some methods considered in this project requiered a modification of this function. The extensions of this harness will be introduced and applied later on the project.
+
+```{r}
+
+## y: counts per sample, n: number of peptides, X: design matrix
+fit_baseline <- function(y, n, X, priorCount = 0.1) {
+  f <- suppressWarnings(
+    glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
+  )
+  W <- f$weights
+  list(
+    coef = f$coefficients,
+    vcov = solve(crossprod(X * sqrt(W))), # (X'WX)^-1
+    dispersion = f$deviance / f$df.residual, # deviance-based, as msqrob2
+    df = f$df.residual
+  )
+}
+
+# test_contrast is the harness function, common to evaluate all the methods under the same function.
+
+test_contrast <- function(fits, L, bound = TRUE) {
+  disp <- sapply(fits, `[[`, "dispersion")
+  df <- sapply(fits, `[[`, "df")
+  ok <- is.finite(disp) & df > 0
+  sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
+  vpost <- dfpost <- rep(NA_real_, length(fits))
+  vpost[ok] <- sq$var.post
+  dfpost[ok] <- sq$df.prior + df[ok]
+  if (bound) {
+    hit <- which(vpost < 1)
+    vpost[hit] <- 1; dfpost[hit] <- Inf
+  }
+  est <- sapply(fits, function(f) sum(L * f$coef))
+  se <- sqrt(sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))) *
+    sqrt(vpost)
+  t <- est / se
+  data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
+}
+
+```
+
+## Simulating dataset 
+
+### Reproducing underdispersion and overdispersion using `simulate_dataset`
+
+This function creates a synthetic dataset that will be used to evaluate the different statistical methods under different conditions such as underdispersion, over dispersion or separation. Since it is a synthetic dataset it will contain the ground truth which will allow to calculate Type I Error and False Discovery Rate among other metrics.
+
+```{r}
+## Simulation of the dataset:
+
+simulate_dataset <- function(nProt, nPerGroup, npep, alpha, beta,
+                             sdPep, sdSample) {
+  x <- rep(0:1, each = nPerGroup)
+  u <- rnorm(length(x), 0, sdSample) # shared by all proteins
+  y <- t(sapply(seq_len(nProt), function(i) {
+    b <- rnorm(npep[i], 0, sdPep)
+    eta <- outer(alpha[i] + b, beta[i] * x + u, "+")
+    colSums(matrix(rbinom(length(eta), 1, plogis(eta)), nrow = npep[i]))
+  }))
+  list(y = y, n = npep, x = x, truth = beta != 0)
+}
+
+```
+
+Brief summary of input parameters of `simulate_dataset()` function:
+
++-----------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Parameter | Description                                                                                                                                                                                                                                                                                                | Possible values                                                                                                                                                                                                                                                                                                         |
++===========+============================================================================================================================================================================================================================================================================================================+=========================================================================================================================================================================================================================================================================================================================+
+| nProt     | Number of proteins to simulate                                                                                                                                                                                                                                                                             | \>= 1                                                                                                                                                                                                                                                                                                                   |
++-----------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| nPerGroup | Number of samples per Group = replicates of each condition                                                                                                                                                                                                                                                 | \>= 2 (only 1 sample is not enough for statistical analysis)                                                                                                                                                                                                                                                            |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | Ex: 3, 5, 10                                                                                                                                                                                                                                                                                                            |
++-----------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| npep      | VECTOR containing the number of peptides for each protein (length of the vector should be = nProt)                                                                                                                                                                                                         | For each element could be:                                                                                                                                                                                                                                                                                              |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | \>= 1 (with 0 protein would not be in the dataset);                                                                                                                                                                                                                                                                     |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | Ex: 1, 2, 5, 10, 30...                                                                                                                                                                                                                                                                                                  |
++-----------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| alpha     | VECTOR (length nProt), represents the (intercept) of the model for each protein, represents also the probability of detecting this protein in condition A                                                                                                                                                  | For each element: any number, negative or positive (its the logit, but directly related to probability). Negative numbers == low probability to detect protein == sparse; Possitive numbers == high P to detect protein == almost complete detection.                                                                   |
++-----------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| beta      | VECTOR (length nProt); represents the change in detection due to condition B (it the usual parameter used in contrast to test if there is a difference between groups)                                                                                                                                     | For each element: any number.                                                                                                                                                                                                                                                                                           |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | beta = 0 means no difference between conditions. (The amount of beta=0 in the vector will be the actual REAL number of proteins under null hypothesis, useful to test type I error)                                                                                                                                     |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | ±1 \< beta \< ±2: moderate effect                                                                                                                                                                                                                                                                                       |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | high absolute beta: creates separation (always detected (\>\>0) or never detected (\<\<0) in condition B.                                                                                                                                                                                                               |
++-----------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| sdPep     | Standard deviation of each peptide in each protein. For each peptide in each protein: sum(nPep) times will randomly pick a value that follow a N(0,sdPep) to create variability in peptide detection. One single value for the whole dataset simulation.                                                   | \>= 0; Ex: 0,1,3                                                                                                                                                                                                                                                                                                        |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | If sdPep = 0; every peptide of each protein will be detected equally.                                                                                                                                                                                                                                                   |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | sdPep = 1, moderate variation.                                                                                                                                                                                                                                                                                          |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | sdPep =3, strong variation;                                                                                                                                                                                                                                                                                             |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | High values can cause underdispersion in statistical analysis. (Some peptides always detected because its randomly selected value is very high; some peptides almost never detected because selected value is very low); selected values are from N(0,sdPep), and if sdPep \>\> 0 very extreme numbers can be selected. |
++-----------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| sdSample  | Standard deviation of the effect of samples. Each sample will have one value obtained from N(0,sdSample) that will be the same across all the proteins of that sample. Represents the quality of the run... (Variability of each sample). For example displaces the detection of all peptides of sample X. | \>= 0.                                                                                                                                                                                                                                                                                                                  |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | Ex: 0, 0.5;                                                                                                                                                                                                                                                                                                             |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | If sdSample = 0. No sample effect. The detectability of a peptide will be the same across all samples of the same condition.                                                                                                                                                                                            |
+|           |                                                                                                                                                                                                                                                                                                            |                                                                                                                                                                                                                                                                                                                         |
+|           |                                                                                                                                                                                                                                                                                                            | sdSample = 0.5 is a realistic value to create some variability to each sample.                                                                                                                                                                                                                                          |
++-----------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+: Below, the function will be used to simulate the most simple cases to visuzalize under and overdispersion problems.
+
+```{r}
+# Common variables to all cases:
+#arbitrary values.
+nProt <- 500 
+nPerGroup <- 3
+npep  = rep(15, nProt) # All proteins will have 15 peptides (arbitrary but constant to keep it simple)
+# alpha will be cero to center the distribution of logits. (in all proteins)
+alpha = rep(0, nProt)
+# beta will be cero to all proteins (no difference for any proteins; all proteins are under null hypothesis), to keep it simple and not make interference with over/under dispersion.
+beta  = rep(0, nProt)
+#sdPep and sdSample will change for the different cases.
+```
+
+Here, simple datasets are created in order to understand what causes underdispersion and overdispersion, hence there is only one condition `NULL` in each dataset so that only overdispersion and underdispersion were studied here.
+
+The first dataset is a control dataset where both `sdPep`and `sdSample` are set to 0 so that no overdispersion nor underdispersion is present in it. This is the base scenario where the assumptions of a bionmial model are met, hence `dispersion=1`.
+
+In order to create the underdispersion dataset `sdPep` was set to 3. This value will allow to create a regime of high heterogeneity were some peptides are always detected and other peptides are almost never detected which will create underdispersion. `sdSample` is kept as 0 so that this dataset only has underdispersed data.
+
+In order to create the overdispersion dataset `sdSample` was set to 1, which will simulates a scenario with heavy batch effects and guarantees ovrdispersion and high correlation between proteins. Equivalent as before, `sdPep` remains 0 so that this dataset only contains overdispersed data.
+
+```{r}
+# Create the datasets
+set.seed(2004)
+# Control dataset without effects
+d_control = simulate_dataset(nProt, nPerGroup,
+                            npep  = npep,
+                            alpha = alpha,
+                            beta  = beta,
+                            sdPep = 0, sdSample = 0)
+set.seed(2004)
+## dataset underdispersion, High sdPep value.
+d_under = simulate_dataset(nProt, nPerGroup,
+                            npep  = npep,
+                            alpha = alpha,
+                            beta  = beta,
+                            sdPep = 3, sdSample = 0)
+set.seed(2004)
+## dataset overdispersion: High sdSample
+d_over = simulate_dataset(nProt, nPerGroup,
+                          npep  = npep,
+                          alpha = alpha,
+                          beta  = beta,
+                           sdPep = 0, sdSample = 1)
+```
+
+```{r}
+# function that outputs the dispersion of a given simulated dataset
+disp_of_dataset = function(dataset) {
+  # Design the model of this dataset
+  X <- model.matrix(~ factor(dataset$x))
+  #Apply fit_baseline() function for each protein.
+  fits_ds <- lapply(seq_len(nrow(dataset$y)), function(i)
+    fit_baseline(dataset$y[i, ], dataset$n[i], X))
+  #return the dispersion of this dataset
+  disp_ds <- sapply(fits_ds, `[[`, "dispersion")
+  return(disp_ds)
+}
+
+```
+
+```{r}
+# Apply the function to all the datasets:
+disp_control <- disp_of_dataset(d_control)
+disp_under <- disp_of_dataset(d_under)
+disp_over  <- disp_of_dataset(d_over)
+
+# Results of all the datasets:
+
+# Control
+cat(sprintf("---- Control ----\n"))
+print(summary(disp_control))
+cat(sprintf("Proportion of proteins with dispersion below 1: %.3f\n", mean(disp_control < 1)))
+cat(sprintf("Proportion of proteins with dispersion above 1: %.3f\n", mean(disp_control > 1)))
+# Expected: around 0.5
+
+
+# Underdispersion
+cat(sprintf("\n---- Underdispersion ----\n"))
+print(summary(disp_under))
+cat(sprintf("Proportion of proteins with dispersion below 1: %.3f\n", mean(disp_under < 1)))
+#Expected: most of them below 1 (proportion ~= 1)
+
+
+# Overdispersion
+cat(sprintf("\n---- Overdispersion ----\n"))
+print(summary(disp_over))
+cat(sprintf("Proportion of proteins with dispersion above 1: %.3f\n", mean(disp_over > 1)))
+# Expected: most of them above 1 (proportion ~= 1)
+```
+
+```{r}
+# Boxplot to compare the 3 distributions of dispersions (across all proteins of each dataset)
+
+labels <- c("Control", "Underdispersion", "Overdispersion")
+
+boxplot(list(Control = disp_control,
+             Underdispersion = disp_under,
+             Overdispersion = disp_over),
+        xaxt = "n",                       
+        ylab = "Dispersion (deviance / df)",
+        main = "Dispersion by dataset")
+
+
+text(x = 1:3,
+     y = par("usr")[3] - 0.05 * diff(par("usr")[3:4]),
+     labels = labels,
+     srt = 45,      
+     adj = 1,       
+     xpd = TRUE)    
+
+abline(h = 1, lty = 2, col = "red") # include a line in dispersion = 1
+```
+
+It can be observed that indeed, each dataset has its expected dispersion:
+
+- `dispersion = 1` for the control dataset
+
+- `dispersion < 1` for the underdispersion dataset
+
+- `dispersion > 1`for the overdispersion dataset
+
+```{r}
+#Saving the simple cases (datasets) as RDS objects.
+# saveRDS(d_control,"dataset_control_simple_ALL_NULL.rds")
+# saveRDS(d_under,"dataset_underdispersion_simple_ALL_NULL.rds")
+# saveRDS(d_over,"dataset_overdispersion_simple_ALL_NULL.rds")
+```
+
+Further in the project, the actual synthetic datasets with which different approaches will be tested, will be created.
+
+## Research question 1
+
+### Recreation of the `priorCount` problem using the pe data
+
+```{r}
+#load pe data.
+data(pe)
+pe
+```
+
+Inspect pe object.
+
+```{r}
+colnames(colData(pe))  
+colData(pe)            
+table(colData(pe)$condition)   
+names(pe)
+```
+
+```{r}
+#Inspect peptide assay
+
+set1 <- pe[["peptide"]]      
+set1
+
+dim(set1)
+colnames(set1)            
+head(rownames(set1))
+```
+
+```{r}
+head(rowData(set1)$Proteins)
+```
+
+```{r}
+m <- assay(set1)
+summary(as.vector(m))
+```
+
+#### Aggregating features
+
+`fun` is the function that defines how peptides intensities are combined into one single protein per sample. In this case it does not matter how peptides are combined (colSums vs. colMeans) since `aggcounts` does not depend on `fun`, it counts the number of peptides that were aggregated per protein.
+
+Therefore this chunk of code is just to check it and there is no need to run it again.
+
+```{r}
+# pe1 <- aggregateFeatures(pe, "peptide", "Proteins", name = "p_sum",
+#                          fun = colSums, na.rm = TRUE)
+# pe2 <- aggregateFeatures(pe, "peptide", "Proteins", name = "p_mean",
+#                          fun = colMeans, na.rm = TRUE)
+# pe3 <- aggregateFeatures(pe, "peptide", "Proteins", name = "p_nona",
+#                          fun = colSums)   # sin na.rm
+# 
+# all.equal(aggcounts(pe1[["p_sum"]]),  aggcounts(pe2[["p_mean"]]))
+# all.equal(aggcounts(pe1[["p_sum"]]),  aggcounts(pe3[["p_nona"]]))
+# se <- pe1[["p_sum"]]
+# y  <- aggcounts(se)
+# n  <- rowData(se)$.n
+# 
+# pep   <- assay(pe[["peptide"]])
+# prot  <- rowData(pe[["peptide"]])$Proteins
+# y_man <- rowsum(1 * !is.na(pep), group = prot)
+# n_man <- as.vector(table(prot)[rownames(y_man)])
+# 
+# all.equal(unname(as.matrix(y)[rownames(y_man), ]), unname(y_man))
+# all(n[match(rownames(y_man), rownames(y))] == n_man)
+# all(y <= n)
+```
+
+Here, peptides are aggregated and counted per protein.
+
+```{r}
+#Agregate peptides to proteins:
+
+pe <- aggregateFeatures(
+  pe,
+  i    = "peptide",
+  fcol = "Proteins",
+  name = "proteinCount",
+  fun  = colSums,
+  na.rm = TRUE
+)
+
+# Extract relevant data that will be used by fit_baseline()
+
+se <- pe[["proteinCount"]]
+y <- aggcounts(se)
+n <- rowData(se)$.n
+X <- model.matrix(~ condition, data = colData(pe))
+
+all(all(y <= n), identical(rownames(y), rownames(se)), nrow(X) == ncol(y))
+
+```
+
+#### Reproducing msqrobGlm with fit_baseline() + harness
+
+```{r}
+#Firstly, establish the contrasts matrix (one column per contrast)
+L <- makeContrast(
+  c("conditione = 0",
+    "conditionc - conditionb = 0",
+    "conditione - (conditionb + conditionc + conditiond)/3 = 0"),
+  parameterNames = colnames(X)
+)
+colnames(L)
+```
+
+```{r}
+#Use msqrobGlm() to then compare with fit_baseline. Using only first contrast
+mods <- suppressWarnings(msqrobGlm(
+  y          = y,  
+  npep       = n,
+  formula    = ~ condition,
+  data       = colData(pe),
+  priorCount = 0.1,
+  binomialBound = TRUE
+))
+length(mods); class(mods[[1]])
+
+names(mods) = rownames(y)
+
+as_fit <- function(m) list(
+  coef       = m@params$coefficients,
+  vcov       = m@params$vcovUnscaled,
+  dispersion = m@params$sigma^2,
+  df         = m@params$df.residual
+)
+
+fits_ref <- lapply(mods, as_fit) #This allow us to input the msqrobGlm() results to the test_contrast() function.
+names(fits_ref) = rownames(y)
+res_ref_harness = test_contrast(fits_ref, L[,1], bound = TRUE)
+```
+
+```{r}
+#Show results of test_contrast
+
+head(res_ref_harness)
+```
+
+```{r}
+#Use the fit_baseline() function instead of msqrobGlm:
+# lapply is used because fit_baseline() only inputs ONE protein, and with lappy we can input all the proteins.
+fits_baseline <- lapply(seq_len(nrow(y)), function(i)
+  fit_baseline(y[i, ], n[i], X, priorCount = 0.1))
+names(fits_baseline) <- rownames(y)
+
+res_baseline_harness <- test_contrast(fits_baseline, L[,1], bound = TRUE)
+
+head(res_baseline_harness)
+```
+
+As expected, both `msqrobGlm` or `fit_baseline()` report the same results, therefore the project can continue using `fit_baseline()` and modifications of it so as to asses the count problems mentioned above.
+
+```{r}
+all.equal(res_ref_harness, res_baseline_harness, tolerance = 1e-10)
+```
+
+#### 
+Reproduction of prior Counts table
+
+Following the same structure of the original table, different priorCounts fo a protein will be analyzed under these conditions:
+
+- 3 vs 3 samples (2 conditions, each 3 replicates)
+
+- n = 10; total peptides detected for this protein.
+
+- condition A: 0/10 peptides
+
+- condition B: 10/10 peptides.
+
+```{r}
+#Creation of the data of this imaginary protein
+n1 = 10
+y1 = rep(c(0,n1), each = 3)
+condition <- factor(rep(c("A", "B"), each = 3))
+X1 <- model.matrix(~ condition)
+colnames(X1)
+```
+
+```{r}
+priorCounts_list = c(0.01,0.1,0.5)
+#Initialize the dataframe
+priorCounts_Table <- data.frame(priorCount = priorCounts_list,
+                      logOR = NA_real_, SE = NA_real_, z = NA_real_)
+#Create the contrast.
+L1 = makeContrast(
+  "conditionB = 0",
+  parameterNames = colnames(X1)
+)[, 1]
+# [, 1] to keep only 1 column, as makeContrast creates a matrix but we only want one contrast.
+
+#Loop that will test along all priorCounts in the list
+for (i in seq_along(priorCounts_list)) {
+  #For each priorCount:
+  # Fit the model with priorCount
+  f   <- fit_baseline(y1, n1, X1, priorCount = priorCounts_list[i])
+  #Calculate the log odds ratio and SE
+  est <- sum(L1 * f$coef)                       # log odds ratio
+  se  <- sqrt(drop(t(L1) %*% f$vcov %*% L1))    # SE 
+  # Append results to the dataframe
+  priorCounts_Table[i, c("logOR", "SE", "z")] <- c(est, se, est / se)
+}
+
+print(priorCounts_Table, digits = 3)
+```
+
+According to the project instructions *"the same separation pattern also gives different evidence depending on n (z = 1.78 for 𝑛 = 1, 4.41 for 𝑛 = 30)".* Hence, here this statement was checked (using n = 1 and n= 30).
+
+```{r}
+n2 = 1
+y2 = rep(c(0,n2), each = 3)
+priorCounts_Table2 <- data.frame(priorCount = priorCounts_list,
+                                logOR = NA_real_, SE = NA_real_, z = NA_real_)
+
+for (i in seq_along(priorCounts_list)) {
+  #For each priorCount:
+  # Fit the model with priorCount
+  f   <- fit_baseline(y2, n2, X1, priorCount = priorCounts_list[i])
+  #Calculate the log odds ratio and SE
+  est <- sum(L1 * f$coef)                       # log odds ratio
+  se  <- sqrt(drop(t(L1) %*% f$vcov %*% L1))    # SE 
+  # Append results to the dataframe
+  priorCounts_Table2[i, c("logOR", "SE", "z")] <- c(est, se, est / se)
+}
+
+print(priorCounts_Table2, digits = 3)
+
+```
+
+```{r}
+n3 = 30
+y3 = rep(c(0,30), each = 3)
+priorCounts_Table3 <- data.frame(priorCount = priorCounts_list,
+                                 logOR = NA_real_, SE = NA_real_, z = NA_real_)
+
+for (i in seq_along(priorCounts_list)) {
+  #For each priorCount:
+  # Fit the model with priorCount
+  f   <- fit_baseline(y3, n3, X1, priorCount = priorCounts_list[i])
+  #Calculate the log odds ratio and SE
+  est <- sum(L1 * f$coef)                       # log odds ratio
+  se  <- sqrt(drop(t(L1) %*% f$vcov %*% L1))    # SE 
+  # Append results to the dataframe
+  priorCounts_Table3[i, c("logOR", "SE", "z")] <- c(est, se, est / se)
+}
+
+print(priorCounts_Table3, digits = 3)
+```
+
+It can be observed how Wald z statistic changed due to different n even though the same priotCount (0.1) was used.
+
+### Comparing different pseudo-count approaches
+
+Firstly, all this approaches will be tested using a single protein so as to ensure that all functions do work before using them on bigger datasets.
+
+#### 1. Cauchy prior (`bayesglm`):
+
+Cauchy priors are heavy-tailed prior distributions (extreme values are more frequent than in a normal distribution), by defaoult it is a Student's t-test distribution centered in 0 with 1 degree of freedom. If applied to the model coefficients to regularize them, it will not over penalize large effects. It shrinks small or uncertain noise toward zero while allowing pronounced effects to keep their high magnitud. Contrarily, a Gaussian distribution shrinks all parameters towards zero which can reduce strong real signals.
+
+Cauchy priors are expected to be useful to asses the separation problem as it prevents explosive estimates (+inf or -inf) and stabilizes standard errors.
+
+```{r}
+# First, using the simple case (same used during priorCounts table)
+#Redefine same conditions
+n1 = 10
+y1 = rep(c(0,n1), each = 3)
+condition <- factor(rep(c("A", "B"), each = 3))
+X1 <- model.matrix(~ condition)
+
+#Print again the table to compare
+# OLD TABLE HERE!! 
+print(priorCounts_Table, digits = 3)
+```
+
+##### `bayesglm()` and `bayesglm.fit()`  comparison
+
+`bayesglm()` and `bayesglm.fit()` will be compared. The idea is to use bayesglm.fit() as the equivalent to fit_baseline() but some characteristics such as covariance matrix can be tricky to calculate.
+
+```{r}
+# fit a bayesglm model:
+
+f1 = arm::bayesglm.fit(X1, cbind(y1, n1 - y1), family = binomial(),intercept = TRUE)
+
+fref = arm::bayesglm(cbind(y1, n1 - y1) ~ condition, family = binomial())
+fref$coefficients
+f1$coefficients
+#Both commands outputs the same results
+names(f1)
+```
+
+As it can seen, the intercept and conditionB parameters are the same. However other metrics such as SE should be checked to remain the same as it will affect the calculation of a Wald statistic.
+
+```{r}
+## SE of summary() from bayesglm()
+se_a <- summary(fref)$coefficients["conditionB", "Std. Error"]
+
+## Use same method that fit_baseline() with the output weights of bayesglm.fit()
+W   <- f1$weights
+V_b <- solve(crossprod(X1 * sqrt(W)))
+se_b <- sqrt(V_b[2, 2])
+
+c(se_summary = se_a, se_weights = se_b)
+```
+
+Since the SE differ from `bayesglm` and `bayesglm.fit` + `fit_baseline()`, it cannot be calculated with the same formula used in fit_baseline(). This occurs because bayesian fitting incorporates prior's information further than the final weights.
+
+Another way to calculate the standard error should be implemented.
+
+```{r}
+V_a <- summary(fref)$cov.unscaled
+V_a[2, 2]^0.5                                   # 3.17
+
+## Recreate the previous value using f1 data (bayesglm.fit)
+sqrt(chol2inv(f1$qr$qr[1:2, 1:2])[2, 2])
+```
+
+Here, the unscaled covariance matrix is reobtained which will allow to mantain coherence in the harness.
+
+##### Comparing deviance and degrees of freedom
+
+```{r}
+#Compare f1 and fref deviance and freedom degrees
+c(dev_fit = f1$deviance, dev_formula = fref$deviance,
+  df_fit  = f1$df.residual, df_formula = fref$df.residual)
+```
+
+These are obtained directly from f1 objects and both deviance and degrees of freedom are the same as bayesglm().
+
+##### New fit function
+
+After these preeliminar checks of how `bayesglm.fit` works, the following function can be used within the common interface, it is equivalent to `fit_baseline` but using cauchy priors.
+
+```{r}
+fit_bayes <- function(y, n, X, scaled = TRUE) {
+  f <- suppressWarnings(
+    arm::bayesglm.fit(X, cbind(y, n - y), family = binomial(),
+                      intercept = TRUE, scaled = scaled))
+  r <- f$rank
+  list(coef       = f$coefficients,
+       # Outputs the correct version of vcov, which is not calculated as in fit_baseline because it needs the information of the prior!
+       vcov       = chol2inv(f$qr$qr[seq_len(r), seq_len(r)]),
+       dispersion = f$deviance / f$df.residual,
+       df         = f$df.residual)
+}
+```
+
+```{r}
+#Test the function:
+
+fb  <- fit_bayes(y1, n1, X1)
+est <- fb$coef[2]; se <- sqrt(fb$vcov[2, 2])
+c(logOR = est, SE = se, z = est / se)
+```
+
+```{r}
+fb$dispersion
+```
+
+The dispersion in this case (complete separation) should be exactly 0, however, since a prior was added, the final dispersion is slightly higher than 0, yet it is not too high and the function converges.
+
+```{r}
+sapply(c(0.01, 0.1, 0.5), function(pc)
+  fit_baseline(y1, n1, X1, priorCount = pc)$dispersion)
+```
+
+As it can be seen, in the baseline function, the dispersion using any of the three priors (0.01, 0.1 and 0.5) is nearly 0, much lower values than the dispersion obtained with Cauchy priors. This means that the Cauchy dispersion is an artifact of the method. (However, fit_baseline still has the problem that Wald test depends on arbitrary priorCounts).
+
+##### Scaling
+
+The above fitting results were obtained by fitting the data using `scale = TRUE`, thus now the same example will be fitted with and without scaling to compare the results.
+
+```{r}
+fb  <- fit_bayes(y1, n1, X1, scaled = TRUE)
+fbu <- fit_bayes(y1, n1, X1, scaled = FALSE)
+
+res_scaled <- function(fit) {
+  est <- fit$coef[2]; se <- sqrt(fit$vcov[2, 2])
+  c(logOR = unname(est), SE = se, z = unname(est / se), disp = fit$dispersion)
+}
+
+rbind(scaled = res_scaled(fb), unscaled = res_scaled(fbu))
+```
+
+As can be observed, there are clear differences between the two fitting approaches, so what does `scaled = TRUE` do?
+
+`bayesglm` applies a Cauchy prior to the coefficients (scale 2.5) and to the intercept (scale 10). The prior is added to the model as extra "pseudo-observations", one per coefficient, so the final standard errors include both the data and the prior.
+
+The argument `scaled` changes how this prior is applied:
+
+- **`scaled = TRUE` (default):** the prior scale of each predictor is divided by its range (for 0/1 variables the range is 1, so nothing changes). The intercept prior is also applied at the *average* of the predictors, for example the midpoint between group A and group B, instead of at the reference group A.
+
+- **`scaled = FALSE`:** the prior scales are used as given, and the intercept prior is applied at the reference group (A).
+
+**Why does it matter?**
+
+With separation, the estimate depends on the prior, so the result depends on how the model is parameterised. In our synthetic example (0/10 vs 10/10, 3 vs 3 samples), the log odds ratio is 10.36 with `scaled = TRUE` and 9.90 with `scaled = FALSE` (z = 3.27 vs 3.48).
+
+**`scaled = TRUE` (default)**
+
+*In favour:*
+
+- Prior scales are comparable across predictors: dividing by the range (or 2·sd) makes the prior refer to the effect of going from the minimum to the maximum of each predictor, so predictors with different units are penalised in a comparable way.
+
+- The intercept prior is applied at the average of the predictors rather than at the reference level, so the result is less sensitive to which level happens to be the reference.
+
+- It is the default and the configuration used by MAST.
+
+*Against:*
+
+- For continuous predictors, the effective prior depends on the sd of the data, so it changes from one protein or dataset to another.
+
+- The intercept prior depends on the group proportions in the design, which makes the prior harder to interpret.
+
+- It is still not invariant to the parametrisation (coding, choice of reference level).
+
+**`scaled = FALSE`**
+
+*In favour:*
+
+- Simple and predictable: each coefficient gets exactly the stated prior (Cauchy(0, 2.5), and Cauchy(0, 10) for the intercept), independent of the data.
+
+- Easy to interpret: with 0/1 coding, the intercept is the logit of the reference group.
+
+*Against:*
+
+- Predictors on different scales receive priors of very different strength.
+
+- The intercept prior acts on the reference level, which can be far from 0 under separation (about −5 in our example), so it shrinks the log odds ratio differently (9.90 vs 10.36) and depends on which group is the reference.
+
+quasi-separation example:
+
+```{r}
+n1 <- 10
+y_quasi <- c(0, 0, 0, 3, 7, 10)
+condition <- factor(rep(c("A", "B"), each = 3))
+X1 <- model.matrix(~ condition)
+
+fits <- list(
+  pseudo_0.1      = fit_baseline(y_quasi, n1, X1, priorCount = 0.1),
+  bayes_scaled    = fit_bayes(y_quasi, n1, X1, scaled = TRUE),
+  bayes_unscaled  = fit_bayes(y_quasi, n1, X1, scaled = FALSE)
+)
+
+summ <- function(f) {
+  est <- f$coef[2]; se <- sqrt(f$vcov[2, 2])
+  c(logOR = unname(est), SE = se, z = unname(est / se), disp = f$dispersion)
+}
+
+print(t(sapply(fits, summ)), digits = 3)
+```
+
+Here we can see that all values are finite but differents between methods, also, the SE is bigger, (not 0) because conditionB has some variance.
+
+No separation example:
+
+```{r}
+y_nosep <- c(2, 4, 3, 7, 6, 8) #arbitrary numbers
+
+#here i can also compare glm.fit() because without separation it is finite.
+fits <- list(
+  pseudo_0.1      = fit_baseline(y_nosep, n1, X1, priorCount = 0.1),
+  bayes_scaled    = fit_bayes(y_nosep, n1, X1, scaled = TRUE),
+  bayes_unscaled  = fit_bayes(y_nosep, n1, X1, scaled = FALSE),
+  glm_mle         = {
+    f <- glm.fit(X1, cbind(y_nosep, n1 - y_nosep), family = binomial())
+    list(coef = f$coefficients,
+         vcov = solve(crossprod(X1 * sqrt(f$weights))),
+         dispersion = f$deviance / f$df.residual)
+  }
+)
+
+print(t(sapply(fits, summ)), digits = 3)
+```
+
+All the methods outputs quite similar and finite results for separated and quasi-separated data therefore Cauchy priors approach does solve the separation problem. Further in the project, this approach will properly evaluated using larger datasets and metrics.
+
+#### 2. Firth's penalization
+
+Firth is a penalization approach that reduces the bias in the estimation via maximum likelihood in generalized linear models. It avoids infinite estimations and reduces bias in small samples. Firth's penalizes the likelihood by the Jeffreys invariant prior, which makes the resulting penalized maximum likelihood estimator mathematically equivalent to the Bayesian Maximum a posteriori (MAP) estimate under a Jeffreys prior.
+
+Penalised likelihood:
+
+$$
+L^*
+(\theta)= L(\theta) ·|I(\theta)|^{1/2}$$
+
+In log scale (log-likelihood)
+
+$$
+\ell^*(\theta) = \ell(\theta) + \frac{1}{2} \ln \left| I(\theta) \right|
+$$
+
+$$
+
+$$
+
+Jeffreys prior then penalized using the square root of the determinant of the Fisher information matrix. Because coefficients are estimated on the logit scale, differences between conditions correspond to log odds ratios. Since this penalty depends on the Fisher information, which itself comes from the observed data, it avoids relying on an arbitrary, user-chosen value such as a `priorCount`.
+
+In our project, we evaluate two `brglm2` methods that follow this same data-driven principle: `MPL_Jeffreys` and `AS_mean`.
+
+- `MPL_Jeffreys` applies the penalty directly to the likelihood
+
+- `AS_mean` modifies the score equations by adding an adjustment term $A$ to cancel the first-order mean bias of the maximum likelihood estimator (an error that is especially pronounced in small sample sizes). Notably, this adjustment term $A$ corresponds to the partial derivative of the Jeffreys penalty.
+
+For exponential family models with a canonical link (such as the binomial model with a logit link used in this project), both approaches coincide mathematically, so both methods should yield essentially the same fits in this project.
+
+##### New fit function
+
+The following function can be used within the common interface, it is equivalent to `fit_baseline` but using firths penalization.
+
+```{r}
+fit_firth <- function(y, n, X, type) {
+  f <- brglm2::brglmFit(
+    x = X, 
+    y = y / n, # proporción de pçetidos en la proteina = cbind(y, n - y)
+    weights = rep_len(n, length(y)), # número de peptidos detectados en la proporción
+    family = binomial(),
+    control = list(type = type)
+  )
+  
+  # this is the same but the previous way to do it is more direct since we have the matrix design as an argument of the function
+  # f <- glm(cbind(y, n - y) ~ 0 + X, family = binomial(),
+  #          method = "brglmFit", type = "AS_mean")
+  
+  W <- f$weights
+  list(
+    coef = f$coefficients,
+    vcov = solve(crossprod(X * sqrt(W))),
+    dispersion = f$deviance / f$df.residual,
+    df = f$df.residual
+  )
+}
+
+
+
+```
+
+##### Comparing `AS_mean` and `MPL_Jeffreys`
+
+Same as before one simulated protein will be used to test that this function works. In this case this protein will model a complete separation scenario
+
+```{r}
+n1 = 10
+y1 = rep(c(0,n1), each = 3)
+condition <- factor(rep(c("A", "B"), each = 3))
+X1 <- model.matrix(~ condition)
+
+firth_jef <- fit_firth(y = y1,n = n1,X = X1,type = "AS_mean")
+firth_jef$coef
+firth_jef$vcov
+firth_jef$df
+firth_jef$dispersion
+```
+
+```{r}
+n1 = 10
+y1 = rep(c(0,n1), each = 3)
+condition <- factor(rep(c("A", "B"), each = 3))
+X1 <- model.matrix(~ condition)
+
+firth_jef <- fit_firth(y = y1,n = n1,X = X1,type = "MPL_Jeffreys")
+firth_jef$coef
+firth_jef$vcov
+firth_jef$df
+firth_jef$dispersion
+```
+
+It can be seen that both approaches perform exactly the same. Although the observed data have zero within-group variance under complete separation, Firth's penalization pulls the fitted probabilities away from 0 and 1 (same as `prioCount`). This creates small, non-zero residuals relative to the expected binomial variance, preventing the estimated dispersion from collapsing to 0 therefore obtaining an apparent value around 0.48.
+
+##### `logistf`
+
+`brglm2` is a general R package for generalized lineal models that contains a fitting function (`brglmFit`) with different internal options such as the ones seen previously (`MPL_Jeffreys` and `AS_mean`).
+
+However, there is a package speciallised in logistic regression with Firth's correction: `logistf` . This package allows to calculate profile intervals and penalised likelihood ratio tests.
+
+Profile likelihood allows to calculate the interval of a parameter by fixing its value in a grid and then reoptimizing the rest of the parameters. Although more slow computationally, unlike Wald test it can capture the asymmetry of the curve in small samples or separated datasets.
+
+Turning `pl = FALSE` deactivates the calculation of this profile likelihoods. However it will be keep as TRUE since the calculation of profile likelihood will be a complementary comparison for Wald test.
+
+Therefore, another fit function will be created
+
+```{r}
+fit_logistf <- function(y, n, X) {
+  # 1.Expand aggregated data into binary data with weights
+  
+  m <- length(y)
+  y_bin <- rep(c(1, 0), each = m)
+  w_all <- c(y, n - y)
+  X_all <- rbind(X, X)
+  
+  keep <- w_all > 0
+  y_bin <- y_bin[keep]
+  w_all <- w_all[keep]
+  X_all <- X_all[keep, , drop = FALSE]
+  
+  # Detects if X already has a intercept so as to not duplicating it in the formula
+  is_int <- apply(X_all, 2, function(col) all(abs(col - 1) < 1e-12))
+  X_cov  <- X_all[, !is_int, drop = FALSE]
+
+  df_fit <- data.frame(y_bin = y_bin, X_cov, check.names = FALSE)
+  rhs    <- if (ncol(X_cov) > 0) paste(paste0("`", colnames(X_cov), "`"), collapse = " + ") else "1"
+  form   <- stats::as.formula(paste(if (any(is_int)) "y_bin ~" else "y_bin ~ 0 +", rhs))
+  
+  #Fitting 
+  fit <- do.call(
+    logistf::logistf,
+    list(
+      formula = form,
+      data    = df_fit,
+      weights = w_all,
+      firth   = TRUE,
+      pl      = TRUE
+    )
+  )
+  
+  beta <- stats::coef(fit)
+  names(beta) <- colnames(X)
+  
+  #Calculate the binomial deviance over the counts
+  eta   <- drop(X %*% beta)
+  p_hat <- pmin(pmax(stats::plogis(eta), 1e-12), 1 - 1e-12)
+  mu    <- n * p_hat
+  dev   <- 2 * sum(
+    ifelse(y > 0, y * log(y / mu), 0) +
+      ifelse((n - y) > 0, (n - y) * log((n - y) / pmax(n - mu, 1e-12)), 0)
+  )
+  
+  df_res <- max(length(y) - ncol(X), 1L)
+  
+  vcov_mat <- fit$var
+  dimnames(vcov_mat) <- list(colnames(X), colnames(X))
+  
+  #amplify the output of the fit_baseline function
+  list(
+    coef       = beta,
+    vcov       = vcov_mat,
+    dispersion = dev / df_res,
+    df         = df_res,
+    ci_lower   = fit$ci.lower,
+    ci_upper   = fit$ci.upper,
+    p_pl       = fit$prob
+  )
+}
+```
+
+```{r}
+# n1 = 10
+# y1 = rep(c(0,n1), each = 3)
+# condition <- factor(rep(c("A", "B"), each = 3))
+# X1 <- model.matrix(~ condition)
+
+fit_logistf_res <- fit_logistf(y = y1,n = n1,X = X1)
+fit_logistf_res$coef
+fit_logistf_res$vcov
+fit_logistf_res$df
+fit_logistf_res$dispersion
+resumen_pl <- data.frame(
+  ci_lower = as.numeric(fit_logistf_res$ci_lower),
+  ci_upper = as.numeric(fit_logistf_res$ci_upper),
+  p_value  = as.numeric(fit_logistf_res$p_pl),
+  row.names = c("Intercept", "conditionB")
+)
+
+print(resumen_pl)
+```
+
+In this case `logistf` is returning the same exact results as `fit_firth()` however, they differ slightly in the variance covariance matrices. This little differences are due to convergence thresholds, IRLS optimization against expanded rows and the curvature calculations, but are so little that it can be assessed that both fitting procedures converge to the same Firth solution.
+
+Comparison of separated data using `fit_firth` , `fit_logistf`, `fit_bayes` scaled and unscaled and `fit_baseline`
+
+```{r}
+n1 = 10
+y1 = rep(c(0,n1), each = 3)
+condition <- factor(rep(c("A", "B"), each = 3))
+X1 <- model.matrix(~ condition)
+fits <- list(
+  pseudo_0.1      = fit_baseline(y1, n1, X1, priorCount = 0.1),
+  bayes_scaled    = fit_bayes(y1, n1, X1, scaled = TRUE),
+  bayes_unscaled  = fit_bayes(y1, n1, X1, scaled = FALSE),
+  firth_jeffrey   = fit_firth(y1, n1, X1, type = "MPL_Jeffrey"),
+  firth_logistf   = fit_logistf(y = y1,n = n1,X = X1)
+)
+
+summ <- function(f) {
+  est <- f$coef[2]; se <- sqrt(f$vcov[2, 2])
+  c(logOR = unname(est), SE = se, z = unname(est / se), disp = f$dispersion)
+}
+
+print(t(sapply(fits, summ)), digits = 3)
+
+```
+
+Example with quasi-likelihood:
+
+```{r}
+
+n1 <- 10
+y_quasi <- c(0, 0, 0, 3, 7, 10)
+condition <- factor(rep(c("A", "B"), each = 3))
+X1 <- model.matrix(~ condition)
+
+fits <- list(
+  pseudo_0.1      = fit_baseline(y_quasi, n1, X1, priorCount = 0.1),
+  bayes_scaled    = fit_bayes(y_quasi, n1, X1, scaled = TRUE),
+  bayes_unscaled  = fit_bayes(y_quasi, n1, X1, scaled = FALSE),
+  firth_jeffrey   = fit_firth(y_quasi, n1, X1, type = "MPL_Jeffrey"),
+  firth_logistf   = fit_logistf(y = y_quasi, n = n1, X = X1)
+)
+
+summ <- function(f) {
+  est <- f$coef[2]; se <- sqrt(f$vcov[2, 2])
+  c(logOR = unname(est), SE = se, z = unname(est / se), disp = f$dispersion)
+}
+
+print(t(sapply(fits, summ)), digits = 3)
+
+
+```
+
+Example with non-separated data
+
+```{r}
+y_nosep <- c(2, 4, 3, 7, 6, 8) #arbitrary numbers
+
+#here i can also compare glm.fit() because without separation it is finite.
+fits <- list(
+  pseudo_0.1      = fit_baseline(y_nosep, n1, X1, priorCount = 0.1),
+  bayes_scaled    = fit_bayes(y_nosep, n1, X1, scaled = TRUE),
+  bayes_unscaled  = fit_bayes(y_nosep, n1, X1, scaled = FALSE),
+  firth_jeffrey   = fit_firth(y_nosep, n1, X1, type = "MPL_Jeffrey"),
+  firth_logistf   = fit_logistf(y = y_nosep, n = n1, X = X1),
+  glm_mle         = {
+    f <- glm.fit(X1, cbind(y_nosep, n1 - y_nosep), family = binomial())
+    list(coef = f$coefficients,
+         vcov = solve(crossprod(X1 * sqrt(f$weights))),
+         dispersion = f$deviance / f$df.residual)
+  }
+  
+)
+
+print(t(sapply(fits, summ)), digits = 3)
+```
+
+#### 3. Likelihood ratio test functions that will used to test 

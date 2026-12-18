@@ -1,0 +1,772 @@
+---
+title: "Firth"
+format: html
+editor: visual
+---
+
+## Installing packages
+
+```{r}
+# Borrar índices temporales corruptos
+unlink(list.files(tempdir(), pattern = "\\.rds$", full.names = TRUE))
+
+# Más tiempo de descarga y otro mirror
+options(timeout = 600)
+options(repos = c(CRAN = "https://cloud.r-project.org"))
+
+if (!requireNamespace("BiocManager", quietly = TRUE))
+  install.packages("BiocManager")
+
+packages <- c("msqrob2", "QFeatures", "limma", "arm", "brglm2", "logistf", "lme4")
+BiocManager::install(packages, update = FALSE, ask = FALSE)
+```
+
+```{r}
+
+library(msqrob2)
+library(QFeatures)
+library(limma)
+library(arm)
+library(brglm2)
+library(logistf)
+library(lme4)
+library(mitml)
+library("QFeatures")  
+library("dplyr") 
+library("tidyr")
+library("ggplot2")
+library("msqrob2")    
+library("stringr")
+library("ExploreModelMatrix")
+library("MsCoreUtils") 
+library("matrixStats")
+library("patchwork")
+library("kableExtra")
+library("ComplexHeatmap")
+library("purrr")
+library("tibble")
+library("scater")
+library("ggcorrplot")
+```
+
+## Functions that I will need
+
+Esta es la función base que nos da el enunciado
+
+```{r}
+test_contrast <- function(fits, L, bound = TRUE) {
+  disp <- sapply(fits, `[[`, "dispersion")
+  df <- sapply(fits, `[[`, "df")
+  ok <- is.finite(disp) & df > 0
+  sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
+  vpost <- dfpost <- rep(NA_real_, length(fits))
+  vpost[ok] <- sq$var.post
+  dfpost[ok] <- sq$df.prior + df[ok]
+  if (bound) {
+    hit <- which(vpost < 1) 
+    vpost[hit] <- 1; dfpost[hit] <- Inf
+  }
+  est <- sapply(fits, function(f) sum(L * f$coef))
+  se <- sqrt(sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))) * sqrt(vpost)
+  t <- est / se
+  data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
+}
+```
+
+## Fitting functions
+
+### Fit base
+
+Función que nos dan ellos
+
+```{r}
+## y: counts per sample, n: number of peptides, X: design matrix
+fit_baseline <- function(y, n, X, priorCount = 0.1) {
+  f <- suppressWarnings(
+    glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
+  )
+  W<- f$weights
+  list(
+    coef = f$coefficients,
+    vcov = solve(crossprod(X * sqrt(W))), # (X'WX)^-1
+    dispersion = f$deviance / f$df.residual, # deviance-based, as msqrob2
+    df = f$df.residual
+  )
+}
+
+```
+
+### Firht's fit
+
+"El prior de Jeffreys penaliza las estimaciones extremas, proporcionalmente a la raíz del determinante de la información de Fisher, y garantiza β finitos. Los coeficientes se estiman en la escala logit, así que el efecto entre condiciones es un log odds ratio."
+
+La idea en esta penalización es añadir un término de penalización en el calculo de la maxima verosimilitud. Esta penalización depende de la información de fisher que a su vez depende de los datos que ya tenemos por lo uqe a diferencia de un prior count, este tipo de penalización no depende arbitrariamente de un valor decidido por el humano.
+
+El enunciado nos pide que probemos usemos un paquete de r `brglm2` con dos tipos de métodos : `AS_mean`y `MPL_Jeffreys`
+
+Ambos siguen la misma idea de penalización: añadir un término que no dependa de un valor arbitrario.
+
+- `MPL_Jeffreys` : penaliza en el cálculo de la verosimilitud
+
+- `AS_mean` : penaliza en el cálculo del score añadiendo un término A. Este témino lo que hace es cancelar el sesgo de primer orden de la media del estimador (es un error que sale solo al calcular parámetros con maxima verosimilitud y que es especialmente grane cuando hay pocas muestras). Es bastante curioso porque este término A es realmente la derivada parcial de la penalización de Jeffreys.
+
+Ambos métodos hacen lo mismo si tratan datos que siguen distribuciones de familias exponenciales con el enlace canónino (es decir, el link de toda la vida, que no le modifican ni nada). Por tanto, como este es el caso, el restultado de ambos ajustes en este proyecto debería ser el mismo para los dos métodos.
+
+```{r}
+fit_firth <- function(y, n, X, type) {
+  f <- brglm2::brglmFit(
+    x = X, 
+    y = y / n, # proporción de pçetidos en la proteina = cbind(y, n - y)
+    weights = rep_len(n, length(y)), # número de peptidos detectados en la proporción
+    family = binomial(),
+    control = list(type = type)
+  )
+  
+  # this is the same but the previous way to do it is more direct since we have the matrix design as an argument of the function
+  # f <- glm(cbind(y, n - y) ~ 0 + X, family = binomial(),
+  #          method = "brglmFit", type = "AS_mean")
+  
+  W <- f$weights
+  list(
+    coef = f$coefficients,
+    vcov = solve(crossprod(X * sqrt(W))),
+    dispersion = f$deviance / f$df.residual,
+    df = f$df.residual
+  )
+}
+
+
+
+```
+
+## LRT function
+
+Para testear la hipótesis se puede usar Wald test como en `test_contrast()` o usar LRT.
+
+Se ha visto que Wald test cuando hay separación falla (SE crece muy rápido y los pvalores se sobreestiman), pero LRT usa directamente l(beta) por lo que es mucho más fiable.
+
+Hay dos funciones:
+
+- LRT normal
+
+- LRT penalizado
+
+La diferencia es que el penalizado coge l(beta)-verosimilitud penalizado
+
+```{r}
+# LRT clásico (sin penalizar)
+lr_ml <- function(y, n, x, priorCount = 0.1) {
+  resp <- cbind(y, n - y) + priorCount # dos columnas detectados y no detectados
+  full <- suppressWarnings(glm(resp ~ x, family = binomial())) #modelo completo
+  null <- suppressWarnings(glm(resp ~ 1, family = binomial())) #modelo nulo: una sola p para todas las muestras (β₁ = 0)
+  null$deviance - full$deviance
+}
+
+
+
+```
+
+## LRT penalized
+
+```{r}
+# LRT penalizado (Firth) con logistf
+lr_firth <- function(y, n, x) {
+  d <- data.frame(det = rep(c(1, 0), each = length(y)),
+                  x   = c(x, x),
+                  w   = c(y, n - y))
+  d <- d[d$w > 0, ] # quita filas con 0 peptidos
+  tryCatch({
+    f <- logistf::logistf(det ~ x, data = d, weights = w)
+    # pasa el p-valor del LRT penalizado a estadístico chi-cuadrado
+    unname(qchisq(f$prob["x"], df = 1, lower.tail = FALSE)) # deshacer chi cuadradro porque logistf te da directamente un p-valor, y tú necesitas el estadístico LR para corregirlo por la dispersión antes de calcular el p-valor final.
+    # se peude sustituir por 
+    # 2 * abs(diff(f$loglik))
+    # 2 * (f$loglik["full"] - f$loglik["null"])
+  }, error = function(e) NA_real_)
+}
+```
+
+Claude:
+
+Dos matices:
+
+- **Es una aproximación.** Con 3 muestras por grupo, pocos péptidos o separación, puede no cumplirse bien. Comprobadlo en las simulaciones: en las proteínas nulas, la proporción con p \< 0.05 debería rondar el 5 %.
+
+- **En `test_lrt()` se usa una F**, `F = LR / φpost` con 1 y `dfpost` grados de libertad, para tener en cuenta que φ también se estima. Cuando `dfpost = ∞` y `φpost = 1`, queda exactamente la χ² con 1 grado de libertad. Esta corrección por quasi-verosimilitud aplicada a un LR penalizado es también una aproximación que conviene mencionar en el informe.
+
+## Logistf
+
+Este paquete hace la penalización de forma automática, además también hace los test pero al hacer los test no tiene en cuenta la moderación que hace el `test_contrast()`. Por eso he decidido no utilizarla. La dejo aquí escrita pero no creo que la incluya en el informe final. Haré un comentario.
+
+```{r}
+
+lr_firth_logistf <- function(y, n, x) {
+  
+  # Construir datos agrupados en formato binario
+  d <- data.frame(
+    det = rep(c(1, 0), each = length(y)),
+    x = c(x, x),
+    w = c(y, n - y)
+  )
+  
+  # Eliminar observaciones con peso cero
+  d <- d[d$w > 0, ]
+  
+  tryCatch({
+    
+    # Ajustar modelo completo penalizado
+    fit_full <- logistf::logistf(
+      det ~ x,
+      data = d,
+      weights = w
+    )
+    
+    # Comparación penalizada: modelo completo vs. modelo sin x
+    test <- anova(
+      fit_full,
+      formula = ~ x,
+      method = "nested"
+    )
+    
+    # Devolver estadístico, grados de libertad y p-valor
+    c(
+      LR = test$chisq,
+      df = test$df,
+      pvalue = test$pval
+    )
+    
+  }, error = function(e) {
+    c(LR = NA, df = NA, pvalue = NA)
+  })
+}
+
+```
+
+## Testear como en test_contrast
+
+`test_contrast()` solo sirve para hacer el wald test. `test_lrt()` está modificado para que haga LRT o LRT penalizado
+
+```{r}
+test_lrt <- function(LR, fits, bound = TRUE) {
+  disp <- sapply(fits, `[[`, "dispersion")
+  df   <- sapply(fits, `[[`, "df")
+  ok <- is.finite(disp) & df > 0
+  sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
+  vpost <- dfpost <- rep(NA_real_, length(fits))
+  vpost[ok]  <- sq$var.post
+  dfpost[ok] <- sq$df.prior + df[ok]
+  if (bound) {
+    hit <- which(vpost < 1)
+    vpost[hit] <- 1; dfpost[hit] <- Inf
+  }
+  Fstat <- LR / vpost
+  data.frame(LR, F = Fstat, df = dfpost,
+             p = pf(Fstat, 1, dfpost, lower.tail = FALSE))
+}
+```
+
+# Try functions on data
+
+## Data
+
+```{r}
+peptideFile <- "https://github.com/statOmics/msqrob2data/raw/refs/heads/main/dda/cptacAvsB_lab3/peptides.txt" 
+
+peptides <- data.table::fread(peptideFile,                                check.names = TRUE,integer64 = "double") 
+head(peptides)
+```
+
+Con CPTAC, tu verdad es solo "levadura = nula, UPS = cambiada". Eso permite tipo I, sensibilidad y FDP de forma aproximada, más los diagnósticos y la invarianza. No permite el sesgo del log OR, ni separar moderate de on/off, ni controlar la sparsity.
+
+```{r}
+quantCols <- grep("Intensity[.]", 
+                  names(peptides), 
+                  value = TRUE) 
+peptides <- peptides |>    
+  mutate(species = grepl(pattern = "UPS",Proteins) |>             as.factor() |>            
+           recode("TRUE"="ups","FALSE" = "yeast"))
+```
+
+```{r}
+(annot <- data.frame(quantCols = quantCols) |>      
+    mutate(sampleId = gsub("Intensity[.]6","", quantCols),   
+           condition = substr(sampleId,1,1),            
+           rep = substr(sampleId, 3, 3)) )
+```
+
+```{r}
+(qf <- readQFeatures(assayData = peptides,                       
+                     colData = annot,                      
+                     name = "peptides",                     
+                     fnames = "Sequence") )
+```
+
+No hace falta log transformar ni normalizar
+
+```{r, warning=FALSE}
+qf <- zeroIsNA(qf, "peptides") # convert 0 to NA 
+# qf <- logTransform(qf, base = 2, i = "peptides", name = "peptides_log") 
+qf <- filterFeatures(   qf, ~ Proteins != "" & ## Remove failed protein inference     
+                          !grepl(";", Proteins)) ## Remove protein groups 
+qf <- filterFeatures(qf, ~ Reverse != "+" & ## Remove decoys                        
+                       Potential.contaminant != "+") ## Remove contaminants 
+nNaRes <- nNA(qf, "peptides") 
+range(nNaRes$nNAcols$pNA) 
+nObs <- 3 
+n <- ncol(qf[["peptides"]]) 
+(qf <- filterNA(qf, i = "peptides", pNA = (n - nObs) / n))   
+# qf <- sweep( 
+#   #Subtract log2 norm factor column-by-column (MARGIN = 2)   
+#   qf,   
+#   MARGIN = 2,   
+#   STATS = nfLogMedianOfRatios(qf,"peptides_log"),   
+#   i = "peptides_log",   
+#   name = "peptides_norm" ) 
+
+  
+qf <- aggregateFeatures(qf,
+                          i = "peptides",                          
+                          fcol = "Proteins",                          
+                          na.rm = TRUE,                         
+                          name = "proteins" ) 
+# 2. Extraer la matriz de valores cuantitativos agregados 
+assay(qf[["proteins"]])  
+# 3. Extraer la matriz que indica cuántos péptidos se sumaron por proteína y muestra 
+y <- aggcounts(qf[["proteins"]]) 
+# cnt <- qf[["proteinCounts"]] #  
+# y <- assay(cnt)                    # proteínas x muestras: péptidos detectados 
+n <- rowData(qf[["proteins"]])$.n               # péptidos por proteína 
+names(n) <- rownames(qf[["proteins"]])  
+X <- model.matrix(~ condition, data = annot)  
+all(all(y <= n), identical(rownames(y), rownames(qf[["proteins"]])), nrow(X) == ncol(y)) 
+```
+
+## Combinaciones a probar
+
+- Firth_mean + Wald
+
+- Firth_mean + LRT penalizado
+
+- Firth_Jeff + Wald
+
+- Firth_Jeff + LRT penalizado
+
+```{r}
+results_firth_mean <- lapply(seq_len(nrow(y)), function(i) {
+  fit_firth(
+    y = y[i, ],
+    n = n[i],
+    X = X,
+    type = "AS_mean"
+  )
+})
+
+results_firth_jeff <- lapply(seq_len(nrow(y)), function(i) {
+  fit_firth(
+    y = y[i, ],
+    n = n[i],
+    X = X,
+    type = "MPL_Jeffreys"
+  )
+})
+```
+
+```{r}
+results_firth_mean[[1]]$coef
+results_firth_mean[[1]]$vcov
+results_firth_mean[[1]]$dispersion
+results_firth_mean[[1]]$df
+```
+
+### Comentario sobre los grados de libertad residuales
+
+La fórmula es: `df = muestras - número de parámetros`
+
+- En el baseline se modifican los conteos con el prior count por lo que no cambia df
+
+- En firth se modifica la estimación de los parámetros pero no cmabia ni el número de muestras ni el número de parámetros. df se mantiene
+
+Al penalizar, los coeficientes/parámetros se encogen.
+
+El ajuste que se está haciendo no es un ajsute lineal , por lo que y_hat ya no es una proyección exacta y no hay una distribución exacta que pueda explicar la distribución de los residuos.
+
+NOTE: fittear es realizar una proyección de Y en el espacio de X, al modificar no linealmente Y, Yhat ya no es la proyección exacta.
+
+```{r}
+results_firth_jeff[[1]]$coef
+results_firth_jeff[[1]]$vcov
+results_firth_jeff[[1]]$dispersion
+results_firth_jeff[[1]]$df
+```
+
+### Comment on covariance matrix
+
+La matriz de covarianzas es la inversa de la información de Fisher. Esto ocurre en todos los métodos e máxima versimilitud.
+
+Hay alguna fórmula qeu incluiré en el informe pero de momento explicación intuitiva:
+
+La información de fisher mide la curvatura de la log-verosimilitud. Lo que buscamos con la log verosimilitud es un máximo por lo que contra más curvatura tenga esa función, el pico del máximo será más estrecho y habrá menos incertidumbre de que ese es el máximo. Por tanto, la varianza es inversamente proporcional a la información de fisher - matriz de covarianzas.
+
+Entender esto es importante porque Wald tests dependen de la varianza para sus cálculos
+
+try with fit_baseline() - this part I think is 1a part
+
+```{r}
+results_baseline <- lapply(seq_len(nrow(y)), function(i) {
+  fit_baseline(
+    y = as.numeric(y[i, ]),
+    n = n[i],
+    X = X
+  )
+})
+
+names(results_baseline) <- rownames(y)
+```
+
+```{r}
+coef_baseline <- do.call(
+  rbind,
+  lapply(results_baseline, function(x) x$coef)
+)
+
+rownames(coef_baseline) <- rownames(y)
+head(coef_baseline)
+
+```
+
+```{r}
+vcov_baseline <- lapply(
+  results_baseline,
+  function(x) x$vcov
+)
+dispersion_baseline <- sapply(
+  results_baseline,
+  function(x) x$dispersion
+)
+
+df_baseline <- sapply(
+  results_baseline,
+  function(x) x$df
+)
+head(vcov_baseline)
+head(dispersion_baseline)
+head(df_baseline)
+```
+
+## Test statistics
+
+EStas funciones hacen los test de cada proteina, después se usa el test\_() para hacer la moderación con todas
+
+```{r}
+# LRT clásico
+LR_ml <- sapply(seq_len(nrow(y)), function(i) {
+  lr_ml(
+    y = as.numeric(y[i, ]),
+    n = n[i],
+    x = annot$condition
+  )
+})
+
+# LRT penalizado (Firth)
+LR_pen <- sapply(seq_len(nrow(y)), function(i) {
+  lr_firth(
+    y = as.numeric(y[i, ]),
+    n = n[i],
+    x = annot$condition
+  )
+})
+
+names(LR_ml) <- rownames(y)
+names(LR_pen) <- rownames(y)
+head(LR_ml)
+head(LR_pen)
+
+
+```
+
+Trying the six combinations
+
+```{r}
+L <- c(0, 1)
+
+# 1. baseline + Wald
+wald_baseline <- test_contrast(results_baseline, L)
+
+# 2. baseline + LRT
+lrt_baseline  <- test_lrt(LR_ml,  results_baseline) 
+
+
+
+# 3. Firth Mean + Wald
+Firth_mean_wald <- test_contrast(results_firth_mean, L)
+
+# 4. Firth Mean + LRT penalizado
+Firth_mean_LRT <- test_lrt(LR_pen, results_firth_mean)
+
+
+
+# 5. Firth Jeffreys + Wald
+wald_Jeff <- test_contrast(results_firth_jeff, L)
+
+# 6. Firth Jeffreys + LRT penalizado
+lrt_pen_Jeff <- test_lrt(LR_pen, results_firth_jeff)
+```
+
+Hay que usar firth con un LRT penalizado
+
+## Firth results
+
+```{r}
+comparison <- data.frame(
+  Protein = rownames(y),
+  Wald_base = wald_baseline$p,
+  LRT_base = lrt_baseline$p,
+  Firth_mean_wald = Firth_mean_wald$p,
+  Firth_mean_LRT = Firth_mean_LRT$p,
+  wald_Jeff = wald_Jeff$p,
+  LRT_pen_Jeff = lrt_pen_Jeff$p
+)
+
+head(comparison)
+```
+
+## Try with synthetic dataset
+
+```{r}
+peptides <- readRDS("dataset_control_simple_ALL_NULL.rds")
+y <- peptides$y
+x <- peptides$x 
+X <- model.matrix(~ x) 
+n <- peptides$n             # péptidos por proteína 
+names(n) <- rownames(peptides)  
+
+
+all(all(y <= n), identical(rownames(y), rownames(qf[["proteins"]])), nrow(X) == ncol(y)) 
+
+# all(y <= n)
+# identical(rownames(y), rownames(qf[["proteins"]])) Me da FALSE
+# nrow(X) == ncol(y)
+
+firth_synthetic <- lapply(seq_len(nrow(y)), function(i) {
+  fit_firth(
+    y = y[i, ],
+    n = n[i],
+    X = X, 
+    type = "MPL_Jeffreys"
+  )
+})
+
+firth_synthetic[[1]]$coef
+firth_synthetic[[1]]$vcov
+firth_synthetic[[1]]$dispersion
+firth_synthetic[[1]]$df
+
+
+LR_pen <- sapply(seq_len(nrow(y)), function(i) {
+  lr_firth(
+    y = as.numeric(y[i, ]),
+    n = n[i],
+    x = x #x minúscula los valores
+  )
+})
+
+lrt_pen_Jeff <- test_lrt(LR_pen, firth_synthetic)
+```
+
+```{r}
+summary(LR_pen)          # esperable: mediana ~0.45, media ~1, máximo < ~12
+head(LR_pen)
+
+# comparar con el LR clásico de la proteína 1
+f1  <- glm(cbind(y[1,], n[1] - y[1,]) ~ x, family = binomial)
+f0  <- glm(cbind(y[1,], n[1] - y[1,]) ~ 1, family = binomial)
+2 * (logLik(f1) - logLik(f0))     # LR sin Firth
+LR_pen[1]                         # debería ser muy parecido
+```
+
+# ESTO NO
+
+Esta es una función de claude que no me ha dado tiempo a mirar en detalle.
+
+```{r}
+evaluate_dataset<- function(path, pc = 0.1, type = "AS_mean") {
+  sim <- readRDS(path)
+  y <- sim$y
+  n <- sim$n
+  x <- sim$x
+  G <- nrow(y)
+  X  <- model.matrix(~ x, data.frame(x = x))
+  X2 <- model.matrix(~ x2, data.frame(x2 = 1 - x))
+  L  <- c(0, 1)
+  rows <- seq_len(G)
+  
+  # 1. Ajustes
+  fb <- lapply(rows, function(i) fit_baseline(y[i, ], n[i], X, priorCount = pc))
+  ff <- lapply(rows, function(i) fit_firth(y[i, ], n[i], X, type))
+  
+  # 2. Estadísticos LR
+  LR_ml  <- sapply(rows, function(i) lr_ml(y[i, ], n[i], x, priorCount = pc))
+  LR_pen <- sapply(rows, function(i) lr_firth(y[i, ], n[i], x))
+  
+  # 3. Cuatro combinaciones coherentes
+  res <- list(
+    ML_Wald    = test_contrast(fb, L),
+    ML_LRT     = test_lrt(LR_ml,  fb),
+    Firth_Wald = test_contrast(ff, L),
+    Firth_LRTp = test_lrt(LR_pen, ff)
+  )
+  
+  # 4. Verdad y covariables (ajusta a lo que traiga cada dataset)
+  truth <- sim$truth
+  type_ <- if (!is.null(sim$type)) sim$type else ifelse(truth, "effect", "null")
+  
+  # 5. Diagnósticos (el LRT no da est)
+  tot <- function(g) rowSums(y[, x == g, drop = FALSE])
+  sep <- tot(0) == 0 | tot(1) == 0 | tot(0) == n * sum(x == 0) | tot(1) == n * sum(x == 1)
+  r0   <- test_contrast(ff, L, bound = FALSE)
+  unsc <- sapply(ff, function(f) drop(t(L) %*% f$vcov %*% L))
+  diag <- c(en_limite = mean(r0$se^2 / unsc < 1, na.rm = TRUE),
+            separadas = mean(sep))
+  
+  # 6. Invarianza (solo ajustes con coef)
+  ff2 <- lapply(rows, function(i) fit_firth(y[i, ], n[i], X2, type))
+  r2  <- test_contrast(ff2, L)
+  inv <- c(est = max(abs(res$Firth_Wald$est + r2$est), na.rm = TRUE),
+           p   = max(abs(res$Firth_Wald$p   - r2$p),   na.rm = TRUE))
+  
+  list(res = res, type = type_, sep = sep, n = n, diag = diag, inv = inv)
+}
+
+out <- evaluate_dataset("dataset_control_simple_ALL_NULL.rds")
+
+```
+
+```{r}
+null <- out$type == "null"
+
+# Tipo I + fallos + uniformidad
+sapply(out$res, function(r) {
+  p <- r$p[null]
+  c(a05 = mean(p < 0.05, na.rm = TRUE),
+    a01 = mean(p < 0.01, na.rm = TRUE),
+    KS  = ks.test(p[!is.na(p)], "punif")$p.value,
+    NA_frac = mean(is.na(p)))
+})
+
+# Descubrimientos con BH (deberían ser ~0)
+sapply(out$res, function(r) sum(p.adjust(r$p, "BH") <= 0.05, na.rm = TRUE))
+
+# Histograma por método
+par(mfrow = c(2, 2))
+for (m in names(out$res)) hist(out$res[[m]]$p, breaks = 20, main = m, xlab = "p")
+
+out$diag; out$inv
+```
+
+```{r}
+r <- out$res$Firth_Wald
+mean(r$est); sd(r$est)           # media distinta de 0 apunta a delta compartido
+
+mean(r$est) / (sd(r$est) / sqrt(nrow(r)))   # tamaño del desplazamiento en errores estándar
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")  # dónde se separa de la diagonal
+hist(out$res$ML_Wald$p, breaks = 50)
+sd(r$t)                    # debería ser ~1 si la escala del estadístico está bien calibrada
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")   # ¿dónde se separa de la diagonal?
+```
+
+Parece que hay discreción de los datos:
+
+Discreción de los datos. Con y entero entre 0 y 15 y solo 6 muestras, los estadísticos toman pocos valores y los p-valores se agrupan. Esto suele dar un histograma con picos y huecos.
+
+Los histogramas salen raros
+
+Ver código y ver resultados
+
+### Underdispersion
+
+```{r}
+out <- evaluate_dataset("dataset_underdispersion_simple_ALL_NULL.rds")
+null <- out$type == "null"
+
+# Tipo I + fallos + uniformidad
+sapply(out$res, function(r) {
+  p <- r$p[null]
+  c(a05 = mean(p < 0.05, na.rm = TRUE),
+    a01 = mean(p < 0.01, na.rm = TRUE),
+    KS  = ks.test(p[!is.na(p)], "punif")$p.value,
+    NA_frac = mean(is.na(p)))
+})
+
+# Descubrimientos con BH (deberían ser ~0)
+sapply(out$res, function(r) sum(p.adjust(r$p, "BH") <= 0.05, na.rm = TRUE))
+
+# Histograma por método
+par(mfrow = c(2, 2))
+for (m in names(out$res)) hist(out$res[[m]]$p, breaks = 20, main = m, xlab = "p")
+
+out$diag; out$inv
+
+```
+
+```{r}
+r <- out$res$Firth_Wald
+mean(r$est); sd(r$est)           # media distinta de 0 apunta a delta compartido
+
+mean(r$est) / (sd(r$est) / sqrt(nrow(r)))   # tamaño del desplazamiento en errores estándar
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")  # dónde se separa de la diagonal
+hist(out$res$ML_Wald$p, breaks = 50)
+sd(r$t)                    # debería ser ~1 si la escala del estadístico está bien calibrada
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")   # ¿dónde se separa de la diagonal?
+```
+
+### Overdispersion
+
+```{r}
+out <- evaluate_dataset("dataset_overdispersion_simple_ALL_NULL.rds")
+null <- out$type == "null"
+
+# Tipo I + fallos + uniformidad
+sapply(out$res, function(r) {
+  p <- r$p[null]
+  c(a05 = mean(p < 0.05, na.rm = TRUE),
+    a01 = mean(p < 0.01, na.rm = TRUE),
+    KS  = ks.test(p[!is.na(p)], "punif")$p.value,
+    NA_frac = mean(is.na(p)))
+})
+
+# Descubrimientos con BH (deberían ser ~0)
+sapply(out$res, function(r) sum(p.adjust(r$p, "BH") <= 0.05, na.rm = TRUE))
+
+# Histograma por método
+par(mfrow = c(2, 2))
+for (m in names(out$res)) hist(out$res[[m]]$p, breaks = 20, main = m, xlab = "p")
+
+out$diag; out$inv
+```
+
+`en_limite` es la fracción de proteínas donde el `bound` fuerza `vpost = 1`. `separadas` es la fracción con un grupo todo 0 o todo completo.
+
+```{r}
+r <- out$res$Firth_Wald
+mean(r$est); sd(r$est)           # media distinta de 0 apunta a delta compartido
+
+mean(r$est) / (sd(r$est) / sqrt(nrow(r)))   # tamaño del desplazamiento en errores estándar
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")  # dónde se separa de la diagonal
+hist(out$res$ML_Wald$p, breaks = 50)
+sd(r$t)                    # debería ser ~1 si la escala del estadístico está bien calibrada
+
+plot(ecdf(r$p)); abline(0, 1, col = "red")   # ¿dónde se separa de la diagonal?
+```
+
+- **Curva sobre la diagonal:** demasiados p pequeños, el test es liberal (más falsos positivos de los esperados).
+
+- **Curva bajo la diagonal:** faltan p pequeños, el test es conservador.
+
+- **Escalones:** los p-valores son discretos, como viste en el control.
+
+Cambiar ECDF y KS por histograma de pvalores y Q-Q plots
