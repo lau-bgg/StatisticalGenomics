@@ -18,8 +18,7 @@ library("lme4")
 library("ggplot2")
 ```
 
-
-## Extended and new functions 
+## Extended and new functions
 
 ```{r}
 # Simulated dataset with invariant peptides correction
@@ -329,9 +328,7 @@ protein_diagnostics <- function(y, n, Z, X, groups) {
 }
 ```
 
-
-
-## Comparison of the different fitters 
+## Comparison of the different fitters
 
 ### Simulated dataset
 
@@ -424,6 +421,7 @@ time_summary <- data.frame(
 
 print(time_summary)
 ```
+
 Evaluation of the results.
 
 ```{r}
@@ -487,7 +485,7 @@ pf_n1 <- pf_n1[order(pf_n1$Method), ]
 knitr::kable(pf_n1, digits = 3, row.names = FALSE)
 ```
 
-Check invariance. 
+Check invariance.
 
 ```{r}
 inv <- check_invariance(sim$y, sim$n, groups = sim$x)
@@ -572,8 +570,6 @@ grid_disp <- sim_disp_grid()
 knitr::kable(grid_disp, digits = 3, row.names = FALSE)
 ```
 
-
-
 ## PE data
 
 ## Recreation of the problem using pe data.
@@ -613,7 +609,6 @@ m <- assay(set1)
 summary(as.vector(m))
 ```
 
-
 ```{r}
 #Agregate peptides to proteins:
 
@@ -645,6 +640,7 @@ We create the variables we need for the analysis.
 is_spike <- grepl("ECOLI", rownames(y))
 table(is_spike)
 ```
+
 CDR covatiate.
 
 ```{r}
@@ -672,6 +668,7 @@ n_eff[idx_m]   <- n_eff_tmp
 
 colnames(X)
 ```
+
 GLM fitting.
 
 ```{r}
@@ -751,7 +748,6 @@ time_summary_pe <- data.frame(
 time_summary_pe
 ```
 
-
 ```{r}
 # Fits behind each result, same order as res_pe_list (needed by build_eval)
 fits_pe_map <- list(
@@ -819,7 +815,6 @@ pf_pe_n1 <- pf_pe_n1[order(pf_pe_n1$Method), ]
 knitr::kable(pf_pe_n1, digits = 3, row.names = FALSE)
 ```
 
-
 Simulation diagnosis for pe.
 
 ```{r}
@@ -877,8 +872,6 @@ data.frame(sample = colnames(y_pe), cdr = colSums(y_pe) / sum(n_pe), condition =
   ggplot(aes(sample, cdr, fill = condition)) + geom_col() +
   theme(axis.text.x = element_text(angle = 90))
 ```
-
-
 
 ## CPTAC data
 
@@ -1065,7 +1058,7 @@ cp_summary <- do.call(rbind, lapply(names(res_cp_list), function(m) {
 knitr::kable(cp_summary, digits = 3, row.names = FALSE)
 ```
 
-Distinguishing n=1 from n>1.
+Distinguishing n=1 from n\>1.
 
 ```{r}
 fits_cp_map <- list(
@@ -1105,10 +1098,9 @@ for (m in names(res_cp_list)) {
 }
 ```
 
-
 ## Mock data
 
-Import Mock data. 
+Import Mock data.
 
 ```{r}
 options(timeout = 600)
@@ -1362,7 +1354,3 @@ for (m in names(pooled_p_mock)) {
   abline(h = 1, col = "red", lty = 2)
 }
 ```
-
-
-
-

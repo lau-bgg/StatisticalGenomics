@@ -1,0 +1,46 @@
+---
+title: "MAIN_LOOP_fits"
+author: "Jaime Salama"
+format: html
+editor: visual
+---
+
+## Packages installation
+
+```{r}
+# Run to install not installed packages.
+libs = c("msqrob2","QFeatures","limma","arm","brglm2", "logistf","lme4")
+
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager")
+}
+
+# Check what is not installed
+not_installed <- libs[!libs %in% rownames(installed.packages())]
+
+# Installing
+if (length(not_installed) > 0) {
+  message("Installing: ", paste(not_installed, collapse = ", "))
+  BiocManager::install(not_installed, ask = FALSE, update = FALSE)
+} else {
+  message("Already installed every package")
+}
+```
+
+## Packages load
+
+```{r}
+for (lib in libs){
+  # Load every package in libs vector.
+  library(lib,character.only = TRUE, quietly = TRUE) 
+  cat(sprintf("Package %s loaded!\n",lib))
+}
+```
+
+## Functions:
+
+Here we create all the functions that will be used during the main loop to compare all the fits.
+
+```{r}
+
+```
