@@ -311,6 +311,23 @@ check_invariance <- function(y, n, groups, lv = levels(factor(groups)),
 }
 ```
 
+```{r}
+# Per-protein dispersion + candidate drivers. Z = list of peptide x sample 0/1 matrices
+protein_diagnostics <- function(y, n, Z, X, groups) {
+  fits <- lapply(seq_len(nrow(y)), function(i) fit_ext(y[i, ], n[i], X, groups))
+  data.frame(
+    prot        = seq_len(nrow(y)),
+    n           = n,
+    disp_dev    = vapply(fits, function(f) if (is.null(f)) NA_real_ else f$dispersion,   numeric(1)),
+    disp_pear   = vapply(fits, function(f) if (is.null(f)) NA_real_ else f$disp_pearson, numeric(1)),
+    sep         = vapply(fits, function(f) isTRUE(f$separated), logical(1)),
+    # share of peptides detected in ALL samples (they add trials but no variance)
+    frac_always = vapply(Z, function(z) mean(rowSums(z) == ncol(z)), numeric(1)),
+    # peptide heterogeneity: spread of per-peptide detection rates within the protein
+    pep_het     = vapply(Z, function(z) if (nrow(z) > 1) sd(rowMeans(z)) else NA_real_, numeric(1))
+  )
+}
+```
 
 
 
@@ -483,6 +500,79 @@ inv_base <- check_invariance(sim$y, sim$n, sim$x,
 knitr::kable(inv_base$summary, digits = 8, row.names = FALSE)
 ```
 
+Simulation diagnosis.
+
+```{r}
+# Simulation design (rebuilt, so it does not depend on later overwrites)
+X_sim      <- model.matrix(~ sim$x)
+groups_sim <- sim$x
+
+diag_sim <- protein_diagnostics(sim$y, sim$n, sim$Z, X_sim, groups_sim)
+diag_sim$effect <- effect
+```
+
+```{r}
+# Dispersion vs number of peptides (log scale; red line = binomial value 1)
+ggplot(filter(diag_sim, !sep), aes(factor(n), disp_pear)) +
+  geom_boxplot() + scale_y_log10() + geom_hline(yintercept = 1, colour = "red", linetype = 2) +
+  labs(x = "Number of peptides", y = "Pearson dispersion")
+
+# Dispersion vs fraction of always-detected peptides
+ggplot(filter(diag_sim, !sep, n > 1), aes(frac_always, disp_pear)) +
+  geom_point(alpha = 0.3) + geom_smooth(se = FALSE) + scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2)
+
+# Dispersion vs peptide heterogeneity
+ggplot(filter(diag_sim, !sep, n > 1), aes(pep_het, disp_pear)) +
+  geom_point(alpha = 0.3) + geom_smooth(se = FALSE) + scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2)
+
+# Distribution of raw Pearson dispersion (log10 scale; red line = 1)
+ggplot(filter(diag_sim, !sep), aes(disp_pear)) +
+  geom_histogram(bins = 40, fill = "steelblue", colour = "white") +
+  scale_x_log10() +
+  geom_vline(xintercept = 1, colour = "red", linetype = 2) +
+  labs(x = "Pearson dispersion (log10)", y = "Number of proteins")
+
+# Same, split by number of peptides
+ggplot(filter(diag_sim, !sep), aes(disp_pear)) +
+  geom_histogram(bins = 30, fill = "steelblue", colour = "white") +
+  scale_x_log10() + geom_vline(xintercept = 1, colour = "red", linetype = 2) +
+  facet_wrap(~ n, scales = "free_y")
+
+# Numeric version of the paper's check: correlation with log dispersion
+with(filter(diag_sim, !sep, n > 1),
+     c(frac_always = cor(frac_always, log(disp_pear), use = "complete.obs"),
+       pep_het     = cor(pep_het,     log(disp_pear), use = "complete.obs")))
+```
+
+Check simulation.
+
+```{r}
+sim_disp_grid <- function(sdPep_set = c(0, 1, 3), sdSample_set = c(0, 0.5),
+                          nProt = 500, nPerGroup = 5) {
+  grid <- expand.grid(sdPep = sdPep_set, sdSample = sdSample_set)   # all combinations
+  do.call(rbind, lapply(seq_len(nrow(grid)), function(k) {
+    sp <- grid$sdPep[k]; ss <- grid$sdSample[k]
+    npep_g  <- rep(c(2, 5, 10, 30), length.out = nProt)
+    alpha_g <- runif(nProt, -2.5, 2.5)
+    s  <- simulate_dataset_eff(nProt, nPerGroup, npep_g, alpha_g, rep(0, nProt), sp, ss)
+    Xg <- model.matrix(~ s$x)
+    d  <- protein_diagnostics(s$y, s$n, s$Z, Xg, s$x)
+    d  <- d[!d$sep, ]                                   # drop separated fits
+    data.frame(sdPep = sp, sdSample = ss,
+               med_disp_dev  = median(d$disp_dev,  na.rm = TRUE),
+               med_disp_pear = median(d$disp_pear, na.rm = TRUE),
+               frac_below1   = mean(d$disp_pear < 1, na.rm = TRUE))
+  }))
+}
+
+set.seed(1)
+grid_disp <- sim_disp_grid()
+knitr::kable(grid_disp, digits = 3, row.names = FALSE)
+```
+
+
 
 ## PE data
 
@@ -587,104 +677,207 @@ GLM fitting.
 ```{r}
 n_prot_pe <- nrow(y)
 
-fits_pe_base <- lapply(seq_len(n_prot_pe), function(i) {
-  fit_ext(y[i, ], n[i], X, groups = groups)
+t_fit_pe_base <- system.time({
+  fits_pe_base <- lapply(seq_len(n_prot_pe), function(i) {
+    fit_ext(y[i, ], n[i], X, groups = groups)
+  })
 })
 
-fits_pe_cdr <- lapply(seq_len(n_prot_pe), function(i) {
-  fit_ext(y[i, ], n[i], X_cdr, groups = groups)
+t_fit_pe_cdr <- system.time({
+  fits_pe_cdr <- lapply(seq_len(n_prot_pe), function(i) {
+    fit_ext(y[i, ], n[i], X_cdr, groups = groups)
+  })
 })
 
-fits_pe_eff <- lapply(seq_len(n_prot_pe), function(i) {
-  if (n_eff[i] == 0) return(NULL)
-  fit_ext(y_eff[i, ], n_eff[i], X, groups = groups)
+t_fit_pe_eff <- system.time({
+  fits_pe_eff <- lapply(seq_len(n_prot_pe), function(i) {
+    if (n_eff[i] == 0) return(NULL)
+    fit_ext(y_eff[i, ], n_eff[i], X, groups = groups)
+  })
 })
 
-fits_pe_eff_cdr <- lapply(seq_len(n_prot_pe), function(i) {
-  if (n_eff[i] == 0) return(NULL)
-  fit_ext(y_eff[i, ], n_eff[i], X_cdr, groups = groups)
+t_fit_pe_eff_cdr <- system.time({
+  fits_pe_eff_cdr <- lapply(seq_len(n_prot_pe), function(i) {
+    if (n_eff[i] == 0) return(NULL)
+    fit_ext(y_eff[i, ], n_eff[i], X_cdr, groups = groups)
+  })
+})
+
+# Peptide detection matrices per protein, aligned with rownames(y)
+idx_pep <- split(seq_len(nrow(det_pep)), pep_prot)
+Z_pe <- lapply(rownames(y), function(p) det_pep[idx_pep[[p]], , drop = FALSE])
+
+# Keep the two conditions of the contrast (2nd vs 1st level)
+lv_pe   <- levels(factor(groups))[1:2]
+keep_s  <- groups %in% lv_pe
+x_pe    <- as.numeric(factor(groups[keep_s], levels = lv_pe)) - 1   # 0/1 group indicator
+Z_pe_2c <- lapply(Z_pe, function(z) z[, keep_s, drop = FALSE])      # same samples for every protein
+
+t_fit_pe_peptide_glmm <- system.time({
+  res_pe_peptide_glmer <- fit_peptide_glmer(Z_pe_2c, x_pe)          # one call, all proteins
 })
 ```
 
 Contrasts.
 
 ```{r}
+# Contrast: 2nd condition vs 1st (coefficient 2 of ~ condition)
 L_pe     <- rep(0, ncol(X))
 L_pe[2]  <- 1
+L_pe_cdr <- c(L_pe, 0)        # extra 0 for the cdr column
 
-L_pe_cdr <- c(L_pe, 0) 
-
+# Same methods, names and settings as the simulation
 res_pe_list <- list(
-  res_pe_Baseline   = test_contrast_ext(fits_pe_base,    L = L_pe,     disp = "deviance", bound = TRUE,  exclude_sep = FALSE),
-  res_pe_PearsonUnb = test_contrast_ext(fits_pe_base,    L = L_pe,     disp = "pearson",  bound = FALSE, exclude_sep = TRUE),
-  res_pe_PearsonBnd = test_contrast_ext(fits_pe_base,    L = L_pe,     disp = "pearson",  bound = TRUE,  exclude_sep = TRUE),
-  res_pe_CDR        = test_contrast_ext(fits_pe_cdr,     L = L_pe_cdr, disp = "pearson",  bound = TRUE,  exclude_sep = TRUE),
-  res_pe_EffTrials  = test_contrast_ext(fits_pe_eff,     L = L_pe,     disp = "pearson",  bound = TRUE,  exclude_sep = TRUE),
-  res_pe_Eff_CDR    = test_contrast_ext(fits_pe_eff_cdr, L = L_pe_cdr, disp = "pearson",  bound = TRUE,  exclude_sep = TRUE)
+  res_Baseline            = test_contrast_ext(fits_pe_base,    L = L_pe,     disp = "deviance", bound = TRUE,  exclude_sep = FALSE),
+  res_Pearson_Bnd_InclSep = test_contrast_ext(fits_pe_base,    L = L_pe,     disp = "pearson",  bound = TRUE,  exclude_sep = FALSE),
+  res_Pearson_Unb_InclSep = test_contrast_ext(fits_pe_base,    L = L_pe,     disp = "pearson",  bound = FALSE, exclude_sep = FALSE),
+  res_PearsonUnb_ExclSep  = test_contrast_ext(fits_pe_base,    L = L_pe,     disp = "pearson",  bound = FALSE, exclude_sep = TRUE),
+  res_EffTrials           = test_contrast_ext(fits_pe_eff,     L = L_pe,     disp = "pearson",  bound = FALSE, exclude_sep = TRUE),
+  res_CDR                 = test_contrast_ext(fits_pe_cdr,     L = L_pe_cdr, disp = "pearson",  bound = FALSE, exclude_sep = TRUE),
+  res_EffTrialsCDR        = test_contrast_ext(fits_pe_eff_cdr, L = L_pe_cdr, disp = "pearson",  bound = TRUE,  exclude_sep = TRUE),
+  res_GLMER               = res_pe_peptide_glmer   # peptide-level model, already a contrast table
 )
 ```
 
-Summary results.
+Computation time.
 
 ```{r}
-pe_summary <- do.call(rbind, lapply(names(res_pe_list), function(m) {
-  res <- res_pe_list[[m]]
-  p   <- res$p
-  fdr <- p.adjust(p, method = "BH")
-  sig <- which(fdr < 0.05)
-
-  data.frame(
-    Method     = m,
-    Sens_FDR05 = mean(fdr[is_spike] < 0.05, na.rm = TRUE),
-    FP_Bg_p05  = mean(p[!is_spike] < 0.05, na.rm = TRUE),
-    FDP_FDR05  = if (length(sig) > 0) mean(!is_spike[sig]) else 0,
-    Frac_Bound = mean(is.infinite(res$df) & !is.na(p)),
-    Frac_NA    = mean(is.na(p))
-  )
-}))
-
-knitr::kable(pe_summary, digits = 3, row.names = FALSE)
+time_summary_pe <- data.frame(
+  model = c("Base", "CDR", "EffTrials", "EffTrials+CDR", "Peptide_GLMER"),
+  elapsed_time = c(t_fit_pe_base["elapsed"], t_fit_pe_cdr["elapsed"],
+                   t_fit_pe_eff["elapsed"], t_fit_pe_eff_cdr["elapsed"],
+                   t_fit_pe_peptide_glmm["elapsed"])
+)
+time_summary_pe
 ```
 
-Distinguishing n=1 from n>1.
 
 ```{r}
+# Fits behind each result, same order as res_pe_list (needed by build_eval)
 fits_pe_map <- list(
-  res_pe_Baseline   = fits_pe_base,
-  res_pe_PearsonUnb = fits_pe_base,
-  res_pe_PearsonBnd = fits_pe_base,
-  res_pe_CDR        = fits_pe_cdr,
-  res_pe_EffTrials  = fits_pe_eff,
-  res_pe_Eff_CDR    = fits_pe_eff_cdr
+  res_Baseline            = fits_pe_base,
+  res_Pearson_Bnd_InclSep = fits_pe_base,
+  res_Pearson_Unb_InclSep = fits_pe_base,
+  res_PearsonUnb_ExclSep  = fits_pe_base,
+  res_EffTrials           = fits_pe_eff,
+  res_CDR                 = fits_pe_cdr,
+  res_EffTrialsCDR        = fits_pe_eff_cdr,
+  res_GLMER               = vector("list", n_prot_pe)  # no GLM fit object
 )
-
-n1_pe_summary <- summarize_by_n1(
-  res_list  = res_pe_list,
-  fits_list = fits_pe_map,
-  n_vec     = n,
-  is_null   = !is_spike
-)
-
-knitr::kable(n1_pe_summary, digits = 3, row.names = FALSE)
 ```
 
-P-values histogram.
+Evaluation variables.
 
 ```{r}
-par(mfrow = c(2, 3))
-for (m in names(res_pe_list)) {
-  p_bg <- res_pe_list[[m]]$p[!is_spike]
-  hist(
-    p_bg,
-    breaks = 20,
-    xlim   = c(0, 1),
-    main   = m,
-    xlab   = "p-value (Human background)",
-    col    = "steelblue",
-    border = "white"
-  )
-}
+# Truth, effect label and sparsity for pe (alpha is unknown, so use observed detection)
+is_null_pe  <- !is_spike                              # E. coli spike-ins are the true effects
+effect_pe   <- ifelse(is_spike, "spike", "null")
+det_frac_pe <- rowSums(y) / (n * ncol(y))             # observed detection fraction per protein
+sparsity_pe <- cut(det_frac_pe, breaks = c(0, 0.25, 0.75, 1),
+                   labels = c("High", "Medium", "Low"), include.lowest = TRUE)
+strata_pe   <- ifelse(n == 1, "n=1", "n>1")
+
+# Sanity check: proteins per stratum (small cells give noisy metrics)
+table(strata_pe, is_null_pe)
+table(sparsity_pe, is_null_pe)
 ```
+
+Evaluation metrics.
+
+```{r}
+# One row per protein x method; reused by every summary and plot below
+ev_pe <- build_eval(res_pe_list, fits_pe_map, n, truth = is_spike,
+                    effect = effect_pe, sparsity = sparsity_pe)
+ev_pe$Method <- factor(ev_pe$Method, levels = names(res_pe_list))  # keep res_pe_list order
+
+# Global metrics (Bias / SD_est are NA because beta is unknown in real data)
+summarise_eval(ev_pe)
+
+# n = 1 vs n > 1
+summarise_eval(ev_pe, c("Method", "nstrat"))
+
+# n stratum + sparsity (may have small cells in pe)
+summarise_eval(ev_pe, c("Method", "nstrat", "sparsity"))
+
+# Proteins where every method returns a p-value (EffTrials / GLMER drop some)
+ok_all <- Reduce(`&`, lapply(res_pe_list, function(r) !is.na(r$p)))
+ev_pe$common <- ev_pe$prot %in% which(ok_all)
+
+# Same summary restricted to the common subset: separates filter effect from model effect
+summarise_eval(filter(ev_pe, common), c("Method", "nstrat"))
+```
+
+Power and FDR.
+
+```{r}
+# Power and achieved FDP at nominal 5% FDR (one effect type: spike)
+pf_pe_all <- power_fdr(res_pe_list, is_null_pe, effect_pe)
+pf_pe_n1  <- power_fdr(res_pe_list, is_null_pe, effect_pe, strata = strata_pe)
+
+pf_pe_n1$Method <- factor(pf_pe_n1$Method, levels = names(res_pe_list))
+pf_pe_n1 <- pf_pe_n1[order(pf_pe_n1$Method), ]
+knitr::kable(pf_pe_n1, digits = 3, row.names = FALSE)
+```
+
+
+Simulation diagnosis for pe.
+
+```{r}
+# Protect against name clashes with the simulation objects
+y_pe <- y; n_pe <- n; X_pe <- X; groups_pe <- groups
+
+# Peptide detection matrices per protein, aligned with rownames(y_pe)
+idx_pep <- split(seq_len(nrow(det_pep)), pep_prot)
+Z_pe    <- lapply(rownames(y_pe), function(p) det_pep[idx_pep[[p]], , drop = FALSE])
+
+# Per-protein dispersion + drivers (same function as in the simulation)
+diag_pe <- protein_diagnostics(y_pe, n_pe, Z_pe, X_pe, groups_pe)
+diag_pe$nbin <- cut(diag_pe$n, breaks = c(0, 1, 2, 5, 10, Inf),
+                    labels = c("1", "2", "3-5", "6-10", ">10"))  # pe has few proteins: bin n
+
+ggplot(filter(diag_pe, !sep), aes(nbin, disp_pear)) +
+  geom_boxplot() + scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
+  labs(x = "Number of peptides", y = "Pearson dispersion")
+
+ggplot(filter(diag_pe, !sep, n > 1), aes(frac_always, disp_pear)) +
+  geom_point(alpha = 0.5) + geom_smooth(se = FALSE) + scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2)
+
+ggplot(filter(diag_pe, !sep, n > 1), aes(pep_het, disp_pear)) +
+  geom_point(alpha = 0.5) + geom_smooth(se = FALSE) + scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2)
+
+# Distribution of raw Pearson dispersion (log10 scale; red line = 1)
+ggplot(filter(diag_pe, !sep), aes(disp_pear)) +
+  geom_histogram(bins = 30, fill = "steelblue", colour = "white") +
+  scale_x_log10() + geom_vline(xintercept = 1, colour = "red", linetype = 2) +
+  labs(x = "Pearson dispersion (log10)", y = "Number of proteins")
+
+# Split by number of peptides (binned)
+ggplot(filter(diag_pe, !sep), aes(disp_pear)) +
+  geom_histogram(bins = 20, fill = "steelblue", colour = "white") +
+  scale_x_log10() + geom_vline(xintercept = 1, colour = "red", linetype = 2) +
+  facet_wrap(~ nbin, scales = "free_y")
+
+# Correlation with log dispersion (the paper reports -0.52 for always-detected fraction)
+with(filter(diag_pe, !sep, n > 1),
+     c(frac_always = cor(frac_always, log(disp_pear), use = "complete.obs"),
+       pep_het     = cor(pep_het,     log(disp_pear), use = "complete.obs")))
+
+# Share of raw dispersions below 1 (the paper reports 92% for pe)
+diag_pe |> filter(!sep) |>
+  summarise(frac_below1_dev  = mean(disp_dev  < 1, na.rm = TRUE),
+            frac_below1_pear = mean(disp_pear < 1, na.rm = TRUE),
+            med_dev  = median(disp_dev,  na.rm = TRUE),
+            med_pear = median(disp_pear, na.rm = TRUE))
+
+# Per-sample detection rate (CDR): spread within a condition suggests sample effects
+data.frame(sample = colnames(y_pe), cdr = colSums(y_pe) / sum(n_pe), condition = groups_pe) |>
+  ggplot(aes(sample, cdr, fill = condition)) + geom_col() +
+  theme(axis.text.x = element_text(angle = 90))
+```
+
 
 
 ## CPTAC data
