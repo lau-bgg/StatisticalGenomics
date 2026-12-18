@@ -108,7 +108,7 @@ Ambos siguen la misma idea de penalización: añadir un término que no dependa 
 
 - `MPL_Jeffreys` : penaliza en el cálculo de la verosimilitud
 
--  `AS_mean` : penaliza en el cálculo del score añadiendo un término A. Este témino lo que hace es cancelar el sesgo de primer orden de la media del estimador (es un error que sale solo al calcular parámetros con maxima verosimilitud y que es especialmente grane cuando hay pocas muestras). Es bastante curioso porque este término A es realmente la derivada parcial de la penalización de Jeffreys.
+- `AS_mean` : penaliza en el cálculo del score añadiendo un término A. Este témino lo que hace es cancelar el sesgo de primer orden de la media del estimador (es un error que sale solo al calcular parámetros con maxima verosimilitud y que es especialmente grane cuando hay pocas muestras). Es bastante curioso porque este término A es realmente la derivada parcial de la penalización de Jeffreys.
 
 Ambos métodos hacen lo mismo si tratan datos que siguen distribuciones de familias exponenciales con el enlace canónino (es decir, el link de toda la vida, que no le modifican ni nada). Por tanto, como este es el caso, el restultado de ambos ajustes en este proyecto debería ser el mismo para los dos métodos.
 
@@ -178,9 +178,10 @@ lr_firth <- function(y, n, x) {
   tryCatch({
     f <- logistf::logistf(det ~ x, data = d, weights = w)
     # pasa el p-valor del LRT penalizado a estadístico chi-cuadrado
-    # qchisq(unname(f$prob["x"]), df = 1, lower.tail = FALSE) # deshacer chi cuadradro porque logistf te da directamente un p-valor, y tú necesitas el estadístico LR para corregirlo por la dispersión antes de calcular el p-valor final.
+    unname(qchisq(f$prob["x"], df = 1, lower.tail = FALSE)) # deshacer chi cuadradro porque logistf te da directamente un p-valor, y tú necesitas el estadístico LR para corregirlo por la dispersión antes de calcular el p-valor final.
     # se peude sustituir por 
-    2 * abs(diff(f$loglik))  
+    # 2 * abs(diff(f$loglik))
+    # 2 * (f$loglik["full"] - f$loglik["null"])
   }, error = function(e) NA_real_)
 }
 ```
@@ -274,6 +275,8 @@ peptideFile <- "https://github.com/statOmics/msqrob2data/raw/refs/heads/main/dda
 peptides <- data.table::fread(peptideFile,                                check.names = TRUE,integer64 = "double") 
 head(peptides)
 ```
+
+Con CPTAC, tu verdad es solo "levadura = nula, UPS = cambiada". Eso permite tipo I, sensibilidad y FDP de forma aproximada, más los diagnósticos y la invarianza. No permite el sesgo del log OR, ni separar moderate de on/off, ni controlar la sparsity.
 
 ```{r}
 quantCols <- grep("Intensity[.]", 
@@ -532,17 +535,23 @@ head(comparison)
 ```{r}
 peptides <- readRDS("dataset_control_simple_ALL_NULL.rds")
 y <- peptides$y
-X <- peptides$x  
+x <- peptides$x 
+X <- model.matrix(~ x) 
 n <- peptides$n             # péptidos por proteína 
 names(n) <- rownames(peptides)  
 
+
 all(all(y <= n), identical(rownames(y), rownames(qf[["proteins"]])), nrow(X) == ncol(y)) 
+
+# all(y <= n)
+# identical(rownames(y), rownames(qf[["proteins"]])) Me da FALSE
+# nrow(X) == ncol(y)
 
 firth_synthetic <- lapply(seq_len(nrow(y)), function(i) {
   fit_firth(
     y = y[i, ],
     n = n[i],
-    X = X,
+    X = X, 
     type = "MPL_Jeffreys"
   )
 })
@@ -557,14 +566,27 @@ LR_pen <- sapply(seq_len(nrow(y)), function(i) {
   lr_firth(
     y = as.numeric(y[i, ]),
     n = n[i],
-    x = annot$condition
+    x = x #x minúscula los valores
   )
 })
 
 lrt_pen_Jeff <- test_lrt(LR_pen, firth_synthetic)
 ```
 
-Estos resultados son raros. no hay intercepto, la matriz de covarianzas tiene un solo número y encima los grados de libertad no corresponden...
+```{r}
+summary(LR_pen)          # esperable: mediana ~0.45, media ~1, máximo < ~12
+head(LR_pen)
+
+# comparar con el LR clásico de la proteína 1
+f1  <- glm(cbind(y[1,], n[1] - y[1,]) ~ x, family = binomial)
+f0  <- glm(cbind(y[1,], n[1] - y[1,]) ~ 1, family = binomial)
+2 * (logLik(f1) - logLik(f0))     # LR sin Firth
+LR_pen[1]                         # debería ser muy parecido
+```
+
+# ESTO NO
+
+Esta es una función de claude que no me ha dado tiempo a mirar en detalle.
 
 ```{r}
 evaluate_dataset<- function(path, pc = 0.1, type = "AS_mean") {
@@ -616,6 +638,7 @@ evaluate_dataset<- function(path, pc = 0.1, type = "AS_mean") {
 }
 
 out <- evaluate_dataset("dataset_control_simple_ALL_NULL.rds")
+
 ```
 
 ```{r}
@@ -725,6 +748,8 @@ for (m in names(out$res)) hist(out$res[[m]]$p, breaks = 20, main = m, xlab = "p"
 out$diag; out$inv
 ```
 
+`en_limite` es la fracción de proteínas donde el `bound` fuerza `vpost = 1`. `separadas` es la fracción con un grupo todo 0 o todo completo.
+
 ```{r}
 r <- out$res$Firth_Wald
 mean(r$est); sd(r$est)           # media distinta de 0 apunta a delta compartido
@@ -737,3 +762,11 @@ sd(r$t)                    # debería ser ~1 si la escala del estadístico está
 
 plot(ecdf(r$p)); abline(0, 1, col = "red")   # ¿dónde se separa de la diagonal?
 ```
+
+- **Curva sobre la diagonal:** demasiados p pequeños, el test es liberal (más falsos positivos de los esperados).
+
+- **Curva bajo la diagonal:** faltan p pequeños, el test es conservador.
+
+- **Escalones:** los p-valores son discretos, como viste en el control.
+
+Cambiar ECDF y KS por histograma de pvalores y Q-Q plots
