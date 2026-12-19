@@ -1,0 +1,11 @@
+"scenario","Method","elapsed"
+"pe_a_vs_e","reference",0.0500000000000114
+"pe_a_vs_e","edger_msqrob_0.1",0
+"pe_a_vs_e","edger_msqrob_0.01",0.0200000000000387
+"pe_a_vs_e","edger_msqrob_0.5",0
+"pe_a_vs_e","edger_edgeR_0.1",0.00999999999999091
+"pe_a_vs_e","edger_edgeR_0.01",0.0200000000000387
+"pe_a_vs_e","edger_edgeR_0.5",0.0199999999999818
+"pe_a_vs_e","edger_none_0.1",0
+"pe_a_vs_e","edger_none_0.01",0
+"pe_a_vs_e","edger_none_0.5",0.0100000000000477
