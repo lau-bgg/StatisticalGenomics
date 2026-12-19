@@ -1,0 +1,679 @@
+---
+title: "Binomial baseline (msqrobGlm-like) vs. an edgeR quasi-likelihood pipeline"
+subtitle: "Line-by-line commentary of `fit_baseline()` / `test_contrast()` and an equivalent `edger_contrast()`"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    code-overflow: wrap
+    embed-resources: true
+    df-print: kable
+execute:
+  warning: false
+  message: false
+params:
+  data_file: "./GitRepo/StatisticalGenomics/results_by_scenario.rds"
+  recon_file: "reconstructed_counts.rds"
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+## Overview
+
+This document does three things:
+
+1.  It annotates, line by line, the two functions used in the simulation
+    study: `fit_baseline()` (equivalent to `msqrob2::msqrobGlm()`) and
+    the shared testing harness `test_contrast()`.
+2.  It adds `edger_contrast()`, which reaches the same kind of result
+    using **edgeR's quasi-likelihood (QL) pipeline**: `DGEList()` →
+    `glmQLFit()` → `glmQLFTest()`. Each line is annotated and compared
+    with its counterpart in `test_contrast()`.
+3.  It runs all three on `results_by_scenario.rds` and compares them.
+
+The key idea that lets edgeR fit a **binomial** model is the *Poisson
+trick*:
+
+> A binomial logistic regression for $y_{gi}$ out of $n_{g}$ is the same
+> model as a Poisson log-linear model on the two cells (detected,
+> missing) of every sample, provided each sample gets its own nuisance
+> intercept. The two models have the same MLE for the logit parameters,
+> the same deviance and the same residual degrees of freedom.
+
+So edgeR with `dispersion = 0` (Poisson) and a "sample + outcome × X"
+design gives exactly the binomial fit that `glm.fit()` produces. The QL
+layer on top of it (deviance / df → `limma::squeezeVar()` → F-test) is
+the same empirical Bayes machinery `test_contrast()` uses.
+
+```{r}
+#| label: setup
+library(limma)
+library(edgeR)
+
+cat("limma", as.character(packageVersion("limma")),
+    "| edgeR", as.character(packageVersion("edgeR")), "\n")
+
+# test_contrast() calls limma::squeezeVar(..., legacy = FALSE). That argument
+# exists only from limma 3.61 (Bioconductor 3.20). On older limma the shim below
+# drops the argument so the document still runs: the older (legacy) estimator
+# of the prior is then used everywhere, by test_contrast() and edger_contrast() alike.
+# With limma >= 3.61 this block does nothing.
+if (!"legacy" %in% names(formals(limma::squeezeVar))) {
+  .sv_orig <- limma::squeezeVar
+  utils::assignInNamespace(
+    "squeezeVar",
+    function(var, df, ..., legacy = NULL) .sv_orig(var, df, ...),
+    ns = "limma"
+  )
+  message("limma < 3.61: squeezeVar(legacy = FALSE) falls back to the legacy estimator.")
+}
+```
+
+## The input data
+
+`results_by_scenario.rds` holds the *output* of the simulation study:
+four scenarios (`binomial`, `underdispersion`, `overdispersion`,
+`mixed`), each with 2000 proteins and, per method, the per-protein fits
+(`fits`), the test results (`res`), the evaluation table (`eval`) with
+the ground truth, and so on.
+
+```{r}
+#| label: load
+x <- readRDS(params$data_file)
+names(x)
+names(x$binomial)
+names(x$binomial$methods)
+str(x$binomial$fits$reference[[2]])
+table(n = x$binomial$diagnostics$n)
+```
+
+The design can be read off the stored fits. There are two coefficients,
+`(Intercept)` and `groups1`, and `df = 8`, so there are 10 samples. The
+`vcov` entries are consistent with 5 samples per group: for example
+`var(intercept) = 1 / (5 (n + 0.2) p (1-p))`. `n` (number of peptides)
+is constant across the samples of a protein and takes the values 1, 2,
+5, 10 and 30.
+
+### Recovering the per-sample counts
+
+The RDS does **not** contain the raw counts `y`, which both
+`fit_baseline()` and `edger_contrast()` need. They can be recovered
+exactly from the stored `reference` fits (the `fit_baseline()` fit with
+`priorCount = 0.1`):
+
+- The coefficients give each group's fitted proportion, hence each
+  group's total $\sum_i y_{gi}$.
+- Among the (few) ways to split each total over 5 samples with
+  $0 \le y \le n$, only the split that reproduces the stored
+  **deviance** and **Pearson** statistic is kept. Ties are broken by
+  refitting with `glm.fit()` itself.
+
+The order of samples *within* a group is not identifiable, but it does
+not matter: every method here is invariant to permuting samples within a
+group. The few remaining ties are symmetries (for example swapping the
+two groups when the effect is exactly 0) that leave every fit and test
+unchanged. The check after the code confirms this by reproducing the
+stored estimates, dispersions and LR statistics.
+
+```{r}
+#| label: reconstruct-functions
+# All multisets of k integers in 0..n that sum to Tot (as rows of a matrix)
+multisets <- function(k, n, Tot) {
+  out <- list()
+  rec <- function(prefix, k, lo, Tot) {
+    if (k == 0) { if (Tot == 0) out[[length(out) + 1]] <<- prefix; return(invisible()) }
+    for (v in lo:n) {
+      if (v * k > Tot) break                  # remaining values are >= v
+      if (Tot - v > n * (k - 1)) next          # cannot reach Tot with what is left
+      rec(c(prefix, v), k - 1, v, Tot - v)
+    }
+  }
+  rec(integer(0), k, 0, Tot)
+  do.call(rbind, out)
+}
+
+# Deviance and Pearson contributions of one group (rows of M) at fitted prob p
+grp_stats <- function(M, n, p, pc) {
+  w  <- n + 2 * pc
+  yy <- (M + pc) / w
+  d  <- 2 * w * (yy * log(yy / p) + (1 - yy) * log((1 - yy) / (1 - p)))
+  pr <- w * (yy - p)^2 / (p * (1 - p))
+  cbind(dev = rowSums(d), pear = rowSums(pr))
+}
+
+# Recover the 10 counts of one protein from its stored reference fit
+recon_one <- function(f, n, pc = 0.1, k = 5) {
+  X <- cbind(1, rep(0:1, each = k))
+  p <- plogis(c(f$coef[1], sum(f$coef)))            # fitted prob. per group
+  Tot <- round(p * k * (n + 2 * pc) - k * pc)        # group totals sum(y)
+  MA <- multisets(k, n, Tot[1]); MB <- multisets(k, n, Tot[2])
+  sA <- grp_stats(MA, n, p[1], pc); sB <- grp_stats(MB, n, p[2], pc)
+  D <- f$dispersion * f$df; P <- f$disp_pearson * f$df
+  oB <- order(sB[, "dev"]); sdB <- sB[oB, "dev"]; tol <- 1e-6 * (1 + D)
+  hits <- NULL
+  for (i in seq_len(nrow(MA))) {                     # pairs matching the deviance
+    tgt <- D - sA[i, "dev"]
+    lo <- findInterval(tgt - tol, sdB) + 1; hi <- findInterval(tgt + tol, sdB)
+    if (hi >= lo) for (j in oB[lo:hi])
+      hits <- rbind(hits, c(i, j, abs(sA[i, "pear"] + sB[j, "pear"] - P)))
+  }
+  hits <- hits[hits[, 3] < 1e-3 * (1 + P), , drop = FALSE]
+  if (nrow(hits) > 1) {                              # tie-break with glm.fit itself
+    pe <- apply(hits, 1, function(h) {
+      y <- c(MA[h[1], ], MB[h[2], ])
+      g <- suppressWarnings(glm.fit(X, cbind(y, n - y) + pc, family = binomial()))
+      abs(sum(g$weights * g$residuals^2) - P)
+    })
+    hits <- hits[which.min(pe), , drop = FALSE]
+  }
+  c(MA[hits[1, 1], ], MB[hits[1, 2], ])
+}
+```
+
+```{r}
+#| label: reconstruct
+#| cache: true
+if (file.exists(params$recon_file)) {
+  counts <- readRDS(params$recon_file)
+} else {
+  counts <- lapply(x, function(sc) {
+    fits <- sc$fits$reference
+    n    <- sc$diagnostics$n
+    Y    <- t(vapply(seq_along(fits), function(g) recon_one(fits[[g]], n[g]),
+                     numeric(10)))
+    truth <- subset(sc$eval, Method == "reference",
+                    select = c(prot, n, effect, isnull, beta))
+    list(y = Y, n = n, truth = truth,
+         separated = vapply(fits, `[[`, logical(1), "separated"))
+  })
+  saveRDS(counts, params$recon_file)
+}
+str(counts$binomial)
+```
+
+## `fit_baseline()`: annotated
+
+```{r}
+#| label: fit-baseline
+## fit_baseline is the equivalent of msqrob2::msqrobGlm()
+## y: counts per sample, n: number of peptides, X: design matrix
+fit_baseline <- function(y, n, X, priorCount = 0.1) {
+  # Binomial GLM for one protein, fitted with the low-level glm.fit():
+  # - the response is a 2-column matrix (successes, failures) = (y, n - y);
+  # - priorCount (0.1) is added to BOTH columns, i.e. each sample gets
+  #   +0.1 "detected" and +0.1 "missing" pseudo-observations. This keeps the
+  #   MLE finite under (quasi-)complete separation (all 0 or all n in a group);
+  # - glm.fit turns the matrix into proportions (y + pc)/(n + 2pc) with prior
+  #   weights n + 2pc, and fits them by IRLS with the logit link;
+  # - suppressWarnings() silences "non-integer counts in a binomial glm!",
+  #   which the pseudo-counts trigger.
+  f <- suppressWarnings(
+    glm.fit(X, cbind(y, n - y) + priorCount, family = binomial())
+  )
+  # IRLS working weights W_i = (n_i + 2pc) * mu_i * (1 - mu_i).
+  # (Strictly, glm.fit returns the weights of the last IRLS iteration.)
+  W <- f$weights
+  list(
+    # MLE of the logit-scale parameters (here: intercept and group effect)
+    coef = f$coefficients,
+    # UNSCALED covariance (X' W X)^-1 = inverse Fisher information.
+    # X * sqrt(W) scales each row i by sqrt(W_i), so crossprod() gives X'WX.
+    # It is multiplied by the (squeezed) dispersion later, in test_contrast().
+    vcov = solve(crossprod(X * sqrt(W))), # (X'WX)^-1
+    # Quasi-likelihood dispersion phi = residual deviance / residual df.
+    # phi = 1 is exact binomial; > 1 is over- and < 1 is underdispersion.
+    dispersion = f$deviance / f$df.residual, # deviance-based, as msqrob2
+    # Residual df = #samples - #coefficients (10 - 2 = 8 here)
+    df = f$df.residual
+  )
+}
+```
+
+## `test_contrast()`: annotated
+
+```{r}
+#| label: test-contrast
+# test_contrast is the harness function, common to evaluate all the methods
+# under the same function.
+# fits : list with one fit_baseline()-like object per protein
+# L    : contrast vector on the coefficients (c(0, 1) = group effect)
+# bound: never let the posterior dispersion fall below the binomial value 1
+test_contrast <- function(fits, L, bound = TRUE) {
+  # Collect the per-protein dispersions phi_g and their residual df d_g
+  disp <- sapply(fits, `[[`, "dispersion")
+  df <- sapply(fits, `[[`, "df")
+  # Keep only proteins whose dispersion can be used (finite, df > 0)
+  ok <- is.finite(disp) & df > 0
+  # Empirical Bayes moderation (limma): fit a scaled-F prior (s0^2, d0) to
+  # the phi_g and shrink each one towards s0^2:
+  #   var.post = (d0 * s0^2 + d_g * phi_g) / (d0 + d_g)
+  # legacy = FALSE uses limma's newer prior estimator (limma >= 3.61).
+  sq <- limma::squeezeVar(disp[ok], df[ok], legacy = FALSE)
+  # Containers for posterior dispersion and posterior df (NA when not ok)
+  vpost <- dfpost <- rep(NA_real_, length(fits))
+  # Moderated (posterior) dispersion
+  vpost[ok] <- sq$var.post
+  # Posterior df = prior df d0 + residual df d_g
+  dfpost[ok] <- sq$df.prior + df[ok]
+  if (bound) {
+    # Proteins whose moderated dispersion is below binomial (phi < 1)...
+    hit <- which(vpost < 1)
+    # ...are tested with the exact binomial variance (phi = 1) and a normal
+    # reference distribution (df = Inf): a plain binomial Wald z-test.
+    vpost[hit] <- 1; dfpost[hit] <- Inf
+  }
+  # Contrast estimate L' beta for every protein (log-odds scale)
+  est <- sapply(fits, function(f) sum(L * f$coef))
+  # Standard error: sqrt(L' (X'WX)^-1 L) * sqrt(posterior dispersion)
+  se <- sqrt(sapply(fits, function(f) drop(t(L) %*% f$vcov %*% L))) *
+    sqrt(vpost)
+  # Moderated WALD t-statistic
+  t <- est / se
+  # Two-sided p-value from a t distribution with posterior df
+  data.frame(est, se, df = dfpost, t, p = 2 * pt(-abs(t), dfpost))
+}
+```
+
+## `edger_contrast()`: the edgeR equivalent
+
+### How the binomial model is written as an edgeR model
+
+For protein $g$ and sample $i$ (with design row $x_i$), `fit_baseline()`
+fits
+
+$$\text{logit}\,P(\text{detected}) = x_i^\top\beta, \qquad y_{gi} \sim \text{Bin}(n_g, \cdot).$$
+
+edgeR fits only log-linear count models with **one design matrix shared
+by all rows**. So every sample is split into two columns, "detected"
+($y$) and "missing" ($n-y$), giving a count matrix with $2S$ columns.
+The fitted model is
+
+$$\log\mu_{gi}^{\text{det}} = \alpha_{gi} + x_i^\top\beta_g, \qquad
+  \log\mu_{gi}^{\text{mis}} = \alpha_{gi}.$$
+
+The sample intercepts $\alpha_{gi}$ absorb each sample's total $n_g$ and
+the probability scale. What remains is
+$\log(\mu^{\text{det}}/\mu^{\text{mis}}) = x_i^\top\beta_g$, which is
+the same logit model. The design is
+
+$$D = \begin{pmatrix} I_S & X \\ I_S & 0 \end{pmatrix}, \qquad
+\text{residual df} = 2S - (S + p) = S - p,$$
+
+so the residual df are the same as in `glm.fit()`. With `dispersion = 0`
+(Poisson), the Poisson deviance equals the binomial deviance, and the
+MLE of $\beta_g$ equals the binomial MLE.
+
+### Step-by-step correspondence
+
+| Step | `fit_baseline()` + `test_contrast()` | `edger_contrast()` |
+|------------------------|------------------------|------------------------|
+| Data | `cbind(y, n - y) + priorCount` per protein | Same two columns for all proteins at once, as a $G \times 2S$ count matrix in a `DGEList` |
+| Model | `glm.fit(..., binomial())`, one protein at a time | `glmQLFit(..., dispersion = 0)`: Poisson GLM with the design $D$ above, all proteins in one call |
+| Dispersion | `deviance / df.residual` | `deviance / df.residual.zeros`, computed inside `glmQLFit(legacy = TRUE)` (same number) |
+| Moderation | `limma::squeezeVar(legacy = FALSE)` | `glmQLFit()` calls `squeezeVar()` itself; we re-run it with `legacy = FALSE` to use the same estimator |
+| Bound $\phi \ge 1$ | `vpost < 1` → `vpost = 1`, `df = Inf` | `bound = "msqrob"`: same rule. `bound = "edgeR"`: edgeR's own `poisson.bound` |
+| Statistic | Wald: $t = \hat\theta / \text{se}$ | Likelihood ratio: $F = \text{LR} / \tilde\phi_g$ (`glmQLFTest`), reported as $t = \text{sign}(\hat\theta)\sqrt F$ |
+| p-value | `2 * pt(-abs(t), dfpost)` | `pf(F, 1, df.total)`, which equals `2 * pt(-abs(t), df.total)` |
+| Estimate | `L' coef` (log-odds) | `logFC * log(2)` (edgeR reports log2) |
+| SE | $\sqrt{L^\top V L\,\tilde\phi}$ | Not available in edgeR; we report the implied SE $|\hat\theta| / \sqrt F$ |
+
+So everything up to and including the moderated dispersion is
+**identical**. The only real difference is the **test**: Wald
+(`test_contrast`) vs. likelihood ratio (edgeR). The two agree
+asymptotically but can differ a lot under separation, where the Wald SE
+blows up (the Hauck–Donner effect).
+
+```{r}
+#| label: edger-contrast
+# Y    : G x S matrix of counts (proteins x samples)   <-> y in fit_baseline()
+# n    : number of peptides, length-G vector (or G x S) <-> n in fit_baseline()
+# X    : S x p design matrix                            <-> X in fit_baseline()
+# L    : contrast on the columns of X                   <-> L in test_contrast()
+# bound: "msqrob" = rule of test_contrast(bound = TRUE);
+#        "edgeR"  = edgeR's native Poisson bound; "none" = no bound
+edger_contrast <- function(Y, n, X, L, priorCount = 0.1,
+                           bound = c("msqrob", "edgeR", "none")) {
+  bound <- match.arg(bound)
+  S <- nrow(X)                       # number of samples
+  G <- nrow(Y)                       # number of proteins ("genes" for edgeR)
+
+  ## 1. Data --------------------------------------------------------------
+  # fit_baseline: cbind(y, n - y) + priorCount, for ONE protein.
+  # Here: the same two columns, side by side for ALL proteins:
+  #   columns 1..S  = detected (y + pc), columns S+1..2S = missing (n - y + pc).
+  # (n - Y recycles n by row, so each protein gets its own n.)
+  counts <- cbind(Y + priorCount, (n - Y) + priorCount)
+  colnames(counts) <- c(paste0("det_", seq_len(S)), paste0("mis_", seq_len(S)))
+
+  # DGEList with every library size = 1, so the offset log(lib.size) is 0.
+  # No calcNormFactors(): the sample intercepts alpha_i in the design absorb
+  # any sample-level scaling, so normalisation cannot change beta.
+  dge <- edgeR::DGEList(counts = counts, lib.size = rep(1, 2 * S))
+
+  ## 2. Design (the Poisson trick) ------------------------------------------
+  # fit_baseline uses X (S x p). edgeR needs a (2S) x (S + p) design:
+  #   [ I_S  X ]  <- detected cells: sample intercept + logit effects
+  #   [ I_S  0 ]  <- missing cells : sample intercept only
+  # The last p coefficients are then exactly the logit coefficients of X.
+  design <- cbind(rbind(diag(S), diag(S)), rbind(X, 0 * X))
+  colnames(design) <- c(paste0("sample", seq_len(S)), colnames(X))
+
+  ## 3. Fit + QL dispersion -------------------------------------------------
+  # glm.fit(..., binomial())  <->  glmQLFit(..., dispersion = 0)
+  #  - dispersion = 0: Poisson GLM (no NB overdispersion), which gives the
+  #    binomial MLE and the binomial deviance;
+  #  - prior.count = 0: report the unshrunk MLE (edgeR shrinks logFC by default);
+  #  - legacy = TRUE: QL dispersion = deviance / df, as in fit_baseline()
+  #    (legacy = FALSE would use edgeR 4's adjusted deviance and adjusted df);
+  #  - abundance.trend = FALSE: no trend of the prior on abundance, because
+  #    test_contrast() calls squeezeVar() without a covariate.
+  fit <- edgeR::glmQLFit(dge, design, dispersion = 0, prior.count = 0,
+                         abundance.trend = FALSE, robust = FALSE,
+                         legacy = TRUE)
+
+  ## 4. Empirical Bayes moderation -------------------------------------------
+  # test_contrast: disp <- fit$dispersion; df <- fit$df
+  s2 <- fit$deviance / fit$df.residual.zeros
+  df <- fit$df.residual.zeros
+  # test_contrast: ok <- is.finite(disp) & df > 0
+  ok <- is.finite(s2) & df > 0
+  # glmQLFit() has already squeezed s2, but calls squeezeVar() without
+  # `legacy`, so limma picks the prior estimator itself. Re-running it
+  # with the exact call of test_contrast() makes the moderation identical.
+  sq <- limma::squeezeVar(s2[ok], df[ok], legacy = FALSE)
+  # test_contrast: vpost[ok] <- sq$var.post ; dfpost <- sq$df.prior + df
+  fit$var.post <- rep(NA_real_, G); fit$var.post[ok] <- sq$var.post
+  fit$df.prior <- rep(NA_real_, G); fit$df.prior[ok] <- sq$df.prior
+  fit$var.prior <- sq$var.prior
+
+  ## 5. Bound at the binomial (Poisson) variance -----------------------------
+  # test_contrast: hit <- which(vpost < 1); vpost[hit] <- 1; dfpost[hit] <- Inf
+  hit <- which(fit$var.post < 1)
+  if (bound == "msqrob") fit$var.post[hit] <- 1
+  # bound == "edgeR": glmQLFTest(poisson.bound = TRUE) leaves var.post as is,
+  # but never reports a p-value smaller than the plain Poisson (= binomial)
+  # LRT p-value. It applies to the same proteins (var.post < 1), but takes
+  # max(p_F, p_LRT) instead of replacing p_F, so it is more conservative.
+
+  ## 6. Test -----------------------------------------------------------------
+  # test_contrast: Wald t = L'beta / sqrt(L'VL * vpost), t-dist on dfpost.
+  # glmQLFTest:    F = LR / var.post, where LR = deviance(reduced model
+  #                without the contrast) - deviance(full model), and
+  #                F ~ F(1, df.prior + df.residual).
+  # The contrast is padded with S zeros for the sample intercepts.
+  res <- edgeR::glmQLFTest(fit, contrast = c(rep(0, S), L),
+                           poisson.bound = (bound == "edgeR"))
+  # LR = dev(reduced) - dev(full) can come out as -1e-15 instead of 0 when the
+  # contrast estimate is exactly 0 (rounding). Clamp it, or sqrt(F) gives NaN.
+  F <- pmax(res$table$F, 0)
+  dfpost <- res$df.total               # glmQLFTest caps it at G * (2S - S - p)
+  p <- res$table$PValue
+  if (bound == "msqrob") {             # binomial LRT on Inf df for the hits
+    dfpost[hit] <- Inf
+    p[hit] <- pchisq(F[hit], df = 1, lower.tail = FALSE)
+  }
+
+  ## 7. Output in the format of test_contrast() --------------------------------
+  # test_contrast: est <- sum(L * coef) (natural log-odds).
+  # edgeR reports log2 fold changes, so convert back to the natural log.
+  est <- res$table$logFC * log(2)
+  # Signed root of F: plays the role of the Wald t (t^2 = F)
+  t <- sign(est) * sqrt(F)
+  # edgeR has no SE; this is the SE that would give the same t
+  # (undefined when F = 0, i.e. no evidence at all: reported as NA)
+  se <- ifelse(F > 0, abs(est) / sqrt(F), NA_real_)
+  data.frame(est, se, df = dfpost, t, p,
+             LR = F * fit$var.post,    # unscaled LR statistic
+             var.post = fit$var.post)  # (bounded) posterior dispersion
+}
+```
+
+## Running the three approaches
+
+```{r}
+#| label: run
+#| cache: true
+X <- cbind(`(Intercept)` = 1, groups1 = rep(0:1, each = 5))  # 5 vs 5 design
+L <- c(0, 1)                                                  # group effect
+
+run_scenario <- function(sc) {
+  Y <- sc$y; n <- sc$n
+  t_base <- system.time({
+    fits <- lapply(seq_len(nrow(Y)), function(g) fit_baseline(Y[g, ], n[g], X))
+    tc   <- test_contrast(fits, L)
+  })[["elapsed"]]
+  t_edger <- system.time(
+    ed <- edger_contrast(Y, n, X, L, bound = "msqrob")
+  )[["elapsed"]]
+  ed_native <- edger_contrast(Y, n, X, L, bound = "edgeR")
+  list(fits = fits, tc = tc, ed = ed, ed_native = ed_native,
+       time = c(baseline = t_base, edgeR = t_edger))
+}
+out <- lapply(counts, run_scenario)
+```
+
+### 1. The reconstruction reproduces the stored results
+
+**Question this table answers:** *are the counts I recovered really the
+data behind your simulation?* If they are, rerunning the methods on them
+must give back the numbers stored in `results_by_scenario.rds`. Every
+column is a **maximum absolute difference** over the 2000 proteins of a
+scenario, so a value of about 0 (1e-15 to 1e-6) means "identical" and
+anything clearly larger means "something differs".
+
+```{r}
+#| label: check-recon
+# Build one row per scenario and stack the rows into a single table.
+# lapply() loops over the scenario names; do.call(rbind, ...) glues the rows together.
+do.call(rbind, lapply(names(out), function(s) {
+  # The fits stored in your RDS for the method "reference" (= fit_baseline(),
+  # priorCount = 0.1): one list(coef, vcov, dispersion, ...) per protein.
+  ref <- x[[s]]$fits$reference
+  # One row of the table for scenario s
+  data.frame(
+    # Which scenario this row describes
+    scenario = s,
+    # Group effect (2nd coefficient, "groups1") from fit_baseline() on the
+    # reconstructed counts, minus the stored one; keep the largest gap.
+    # ~1e-9 => the recovered counts give the same estimates.
+    max_diff_coef = max(abs(sapply(out[[s]]$fits, function(f) f$coef[2]) -
+                            sapply(ref, function(f) f$coef[2]))),
+    # Same for the deviance-based dispersion (deviance / df).
+    # ~1e-15 => the recovered counts give the same deviance, so the per-sample
+    # counts (not only the group totals) are right.
+    max_diff_disp = max(abs(sapply(out[[s]]$fits, `[[`, "dispersion") -
+                            sapply(ref, `[[`, "dispersion"))),
+    # Likelihood-ratio statistic from edgeR vs the stored "baseline_lrt" method
+    # (same binomial model, tested with an LRT). ~1e-7 => edgeR fits exactly the
+    # same model as glm.fit(), through the Poisson trick.
+    max_diff_LR_edgeR_vs_stored = max(abs(out[[s]]$ed$LR - x[[s]]$res$baseline_lrt$LR)),
+    # p-values of test_contrast() rerun now vs the stored "reference" p-values.
+    # ~0 => same data, same code and same limma estimator as in your study.
+    max_diff_p_tc_vs_stored = max(abs(out[[s]]$tc$p - x[[s]]$res$reference$p))
+  )
+}))
+```
+
+**How to read it.** All four columns near 0 means that the
+reconstruction is exact and that edgeR fits the same model. If only
+`max_diff_p_tc_vs_stored` is larger (for example 0.05), the data are
+fine but your limma version uses a different prior estimator (see the
+setup chunk).
+
+### 2. `edger_contrast()` vs `test_contrast()`: what is identical and what is not
+
+**Question this table answers:** *which steps of the two pipelines give
+the same numbers, and where do they part ways?* The first three columns
+check the steps that should be identical. The correlations show how far
+the two tests (Wald vs. LR) agree.
+
+```{r}
+#| label: compare-numbers
+# One row per scenario, stacked into one table (same pattern as above)
+do.call(rbind, lapply(names(out), function(s) {
+  # tc: output of test_contrast()  (Wald test)        - one row per protein
+  # ed: output of edger_contrast() (likelihood ratio) - one row per protein
+  tc <- out[[s]]$tc; ed <- out[[s]]$ed
+  # TRUE for proteins with (quasi-)complete separation, e.g. all peptides seen
+  # in one group and none in the other (flag stored in your reference fits)
+  sep <- counts[[s]]$separated
+  # test_contrast() does not return its posterior dispersion, but it can be
+  # recovered: se^2 = (L' V L) * vpost, so vpost = se^2 / (L' V L).
+  # This is the moderated (and bounded) dispersion that test_contrast() used.
+  vp_tc <- tc$se^2 / sapply(out[[s]]$fits, function(f) drop(t(L) %*% f$vcov %*% L))
+  # -log10 p-values. A p-value that underflows to exactly 0 gives Inf here and
+  # would break cor() (the result would be NaN), so such p-values are counted
+  # and left out of the correlations.
+  lp_ed <- -log10(ed$p); lp_tc <- -log10(tc$p)
+  # Proteins where both p-values are finite and > 0 (usable for correlations)
+  fin <- is.finite(lp_ed) & is.finite(lp_tc)
+  data.frame(
+    # Which scenario this row describes
+    scenario = s,
+    # Largest gap between the edgeR and glm.fit estimates of the group effect.
+    # ~1e-6 => same MLE (the gap is just the IRLS convergence tolerance).
+    max_diff_est = max(abs(ed$est - tc$est)),
+    # Largest gap between the two moderated dispersions.
+    # ~1e-8 => same deviance, same squeezeVar(), same bound at 1.
+    max_diff_var.post = max(abs(ed$var.post - vp_tc)),
+    # Same posterior degrees of freedom? Only compared where test_contrast's df
+    # is finite (bounded proteins have df = Inf in both).
+    same_df = isTRUE(all.equal(ed$df[is.finite(tc$df)], tc$df[is.finite(tc$df)])),
+    # Number of p-values that are exactly 0 (too small to store in a double)
+    n_p0_edgeR = sum(ed$p == 0, na.rm = TRUE),
+    n_p0_tc    = sum(tc$p == 0, na.rm = TRUE),
+    # Number of missing p-values (should be 0)
+    n_NA_p = sum(is.na(ed$p)) + sum(is.na(tc$p)),
+    # Correlation of -log10 p between the two tests, over all usable proteins.
+    # 1 = same ranking of evidence; lower = the tests disagree more.
+    cor_log10p_all = cor(lp_ed[fin], lp_tc[fin]),
+    # Same correlation without the separated proteins. If it is clearly higher,
+    # the disagreement comes mostly from separation (where Wald is unreliable).
+    cor_log10p_not_separated = cor(lp_ed[fin & !sep], lp_tc[fin & !sep]),
+    # How many proteins are separated in this scenario
+    n_separated = sum(sep),
+    # Run time (seconds) of glm.fit loop + test_contrast vs one edgeR call
+    time_baseline_s = out[[s]]$time[["baseline"]],
+    time_edgeR_s = out[[s]]$time[["edgeR"]]
+  )
+}))
+```
+
+**How to read it.**
+
+- `max_diff_est`, `max_diff_var.post` close to 0 and `same_df = TRUE`:
+  the model, the estimate, the dispersion, the moderation and the bound
+  are the same in both pipelines.
+- `cor_log10p_*` below 1: everything that differs comes from the test
+  itself (Wald vs. likelihood ratio). Compare `cor_log10p_not_separated`
+  with `cor_log10p_all` to see how much of the disagreement is caused by
+  separated proteins.
+- `n_p0_*` above 0: some effects are so strong that the p-value is
+  smaller than about 1e-308 and is stored as 0. That is not an error in
+  the fit, but those proteins cannot be shown on a log scale.
+- `time_*`: edgeR fits all proteins in one vectorised call.
+
+The estimates, posterior dispersions and degrees of freedom are the same
+(up to the convergence tolerance of the two IRLS implementations). The
+p-values differ only because of Wald vs. LR.
+
+```{r}
+#| label: plot-p
+#| fig-width: 10
+#| fig-height: 9
+op <- par(mfrow = c(2, 2), mar = c(4.2, 4.2, 2.5, 1))
+for (s in names(out)) {
+  tc <- out[[s]]$tc; ed <- out[[s]]$ed; sep <- counts[[s]]$separated
+  # p-values that underflow to 0 would give -log10(p) = Inf; floor them at
+  # the smallest double. Drop any NA p-values so the axis limits stay finite.
+  lp_tc <- -log10(pmax(tc$p, .Machine$double.xmin))
+  lp_ed <- -log10(pmax(ed$p, .Machine$double.xmin))
+  keep  <- is.finite(lp_tc) & is.finite(lp_ed)
+  lim   <- range(c(lp_tc[keep], lp_ed[keep]))
+  plot(lp_tc[keep], lp_ed[keep], pch = 16, cex = 0.5,
+       col = ifelse(sep[keep], "#D55E00", adjustcolor("#0072B2", 0.5)),
+       xlim = lim, ylim = lim, main = s,
+       xlab = "-log10 p  test_contrast (Wald)",
+       ylab = "-log10 p  edger_contrast (LR)")
+  abline(0, 1, lty = 2)
+  legend("topleft", c("not separated", "separated"), pch = 16, bty = "n",
+         col = c("#0072B2", "#D55E00"))
+  if (any(!keep)) mtext(sprintf("%d proteins with NA p-value not shown", sum(!keep)),
+                        side = 3, line = 0.2, cex = 0.8)
+}
+par(op)
+```
+
+Almost all points lie on or above the diagonal, so the LR test is at
+least as significant as the Wald test. The gap grows with the size of
+the effect and is largest for the separated proteins (orange). There the
+Wald SE is inflated by the flat likelihood (Hauck–Donner effect), so the
+Wald p-value stays modest even for clear on/off differences, while the
+LR statistic keeps growing.
+
+### 3. Performance against the ground truth
+
+Power and observed FDP at a nominal 5% FDR (Benjamini–Hochberg) for
+non-null proteins, using the truth stored in `eval`. For reference, the
+table also includes the stored `baseline_lrt` method.
+
+```{r}
+#| label: performance
+perf <- function(p, truth, alpha = 0.05) {
+  sig <- p.adjust(p, "BH") <= alpha
+  sig[is.na(sig)] <- FALSE              # NA p-values count as not significant
+  c(N_sig = sum(sig),
+    FDP = if (any(sig)) mean(truth$isnull[sig]) else 0,
+    power_moderate = mean(sig[truth$effect == "moderate"]),
+    power_on_off  = mean(sig[truth$effect == "on_off"]))
+}
+tab <- do.call(rbind, lapply(names(out), function(s) {
+  tr <- counts[[s]]$truth
+  meths <- list(
+    test_contrast            = out[[s]]$tc$p,
+    edger_contrast_msqrob    = out[[s]]$ed$p,
+    edger_contrast_edgeRbound = out[[s]]$ed_native$p,
+    stored_reference         = x[[s]]$res$reference$p,
+    stored_baseline_lrt      = x[[s]]$res$baseline_lrt$p)
+  do.call(rbind, lapply(names(meths), function(m)
+    data.frame(scenario = s, method = m, t(round(perf(meths[[m]], tr), 3)))))
+}))
+tab
+```
+
+`edger_contrast()` should track `stored_baseline_lrt` (same model, same
+test), and `test_contrast()` should track `stored_reference`. Any
+residual gap comes from the limma prior estimator noted in the setup
+chunk. Compared with the Wald test, the LR test mainly gains power for
+the `on_off` proteins, which are the ones prone to separation. The FDP
+problem in the overdispersion scenario is shared by every variant: it
+comes from the dispersion model, not from the choice between edgeR and
+glm.
+
+## Summary
+
+- **Identical between the two pipelines**: the binomial model (written
+  in edgeR as a Poisson GLM with sample intercepts and
+  `dispersion = 0`), the coefficient estimates, the deviance-based QL
+  dispersion, the residual df, the empirical Bayes moderation
+  (`squeezeVar`) and the bound at the binomial variance.
+- **Different**: `test_contrast()` uses a moderated **Wald** t-test,
+  while edgeR's `glmQLFTest()` uses a moderated **likelihood-ratio**
+  F-test. The two agree for small effects. For large effects, and above
+  all under separation, the LR test is clearly more significant, because
+  the Wald SE breaks down there. `edger_contrast()` is therefore the
+  edgeR counterpart of the stored `baseline_lrt` method, not of
+  `reference`.
+- **Bound**: `bound = "msqrob"` copies `test_contrast(bound = TRUE)`.
+  edgeR's built-in `poisson.bound` (`bound = "edgeR"`) applies to the
+  same proteins but keeps the larger of the F and Poisson p-values, so
+  it is slightly more conservative.
+- **Speed**: edgeR fits all proteins in one vectorised C++ call instead
+  of one `glm.fit()` per protein.
+
+```{r}
+#| label: session
+sessionInfo()
+```
