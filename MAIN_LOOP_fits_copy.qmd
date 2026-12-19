@@ -9,7 +9,7 @@ editor: visual
 
 ```{r}
 # Run to install not installed packages.
-libs = c("msqrob2","QFeatures","limma","arm","brglm2", "logistf","lme4","dplyr","ggplot2")
+libs = c("msqrob2","QFeatures","limma","arm","brglm2", "logistf","lme4","dplyr","ggplot2","edgeR")
 
 if (!requireNamespace("BiocManager", quietly = TRUE)) {
   install.packages("BiocManager")
@@ -402,6 +402,112 @@ fit_peptide_glmer <- function(Z, x) {
 }
 ```
 
+Function to fit model and test contrast using edgeR (glmQLFtest) aproach.
+
+```{r}
+# Y    : G x S matrix of counts (proteins x samples)   <-> y in fit_baseline()
+# n    : number of peptides, length-G vector (or G x S) <-> n in fit_baseline()
+# X    : S x p design matrix                            <-> X in fit_baseline()
+# L    : contrast on the columns of X                   <-> L in test_contrast()
+# bound: "msqrob" = rule of test_contrast(bound = TRUE);
+#        "edgeR"  = edgeR's native Poisson bound; "none" = no bound
+edger_contrast <- function(Y, n, X, L, priorCount = 0.1,
+                           bound = c("msqrob", "edgeR", "none")) {
+  bound <- match.arg(bound)
+  S <- nrow(X)                       # number of samples
+  G <- nrow(Y)                       # number of proteins ("genes" for edgeR)
+  
+  ## 1. Data --------------------------------------------------------------
+  # fit_baseline: cbind(y, n - y) + priorCount, for ONE protein.
+  # Here: the same two columns, side by side for ALL proteins:
+  #   columns 1..S  = detected (y + pc), columns S+1..2S = missing (n - y + pc).
+  # (n - Y recycles n by row, so each protein gets its own n.)
+  counts <- cbind(Y + priorCount, (n - Y) + priorCount)
+  colnames(counts) <- c(paste0("det_", seq_len(S)), paste0("mis_", seq_len(S)))
+  
+  # DGEList with every library size = 1, so the offset log(lib.size) is 0.
+  # No calcNormFactors(): the sample intercepts alpha_i in the design absorb
+  # any sample-level scaling, so normalisation cannot change beta.
+  dge <- edgeR::DGEList(counts = counts, lib.size = rep(1, 2 * S))
+  
+  ## 2. Design (the Poisson trick) ------------------------------------------
+  # fit_baseline uses X (S x p). edgeR needs a (2S) x (S + p) design:
+  #   [ I_S  X ]  <- detected cells: sample intercept + logit effects
+  #   [ I_S  0 ]  <- missing cells : sample intercept only
+  # The last p coefficients are then exactly the logit coefficients of X.
+  design <- cbind(rbind(diag(S), diag(S)), rbind(X, 0 * X))
+  colnames(design) <- c(paste0("sample", seq_len(S)), colnames(X))
+  
+  ## 3. Fit + QL dispersion -------------------------------------------------
+  # glm.fit(..., binomial())  <->  glmQLFit(..., dispersion = 0)
+  #  - dispersion = 0: Poisson GLM (no NB overdispersion), which gives the
+  #    binomial MLE and the binomial deviance;
+  #  - prior.count = 0: report the unshrunk MLE (edgeR shrinks logFC by default);
+  #  - legacy = TRUE: QL dispersion = deviance / df, as in fit_baseline()
+  #    (legacy = FALSE would use edgeR 4's adjusted deviance and adjusted df);
+  #  - abundance.trend = FALSE: no trend of the prior on abundance, because
+  #    test_contrast() calls squeezeVar() without a covariate.
+  fit <- edgeR::glmQLFit(dge, design, dispersion = 0, prior.count = 0,
+                         abundance.trend = FALSE, robust = FALSE,
+                         legacy = TRUE)
+  
+  ## 4. Empirical Bayes moderation -------------------------------------------
+  # test_contrast: disp <- fit$dispersion; df <- fit$df
+  s2 <- fit$deviance / fit$df.residual.zeros
+  df <- fit$df.residual.zeros
+  # test_contrast: ok <- is.finite(disp) & df > 0
+  ok <- is.finite(s2) & df > 0
+  # glmQLFit() has already squeezed s2, but calls squeezeVar() without
+  # `legacy`, so limma picks the prior estimator itself. Re-running it
+  # with the exact call of test_contrast() makes the moderation identical.
+  sq <- limma::squeezeVar(s2[ok], df[ok], legacy = FALSE)
+  # test_contrast: vpost[ok] <- sq$var.post ; dfpost <- sq$df.prior + df
+  fit$var.post <- rep(NA_real_, G); fit$var.post[ok] <- sq$var.post
+  fit$df.prior <- rep(NA_real_, G); fit$df.prior[ok] <- sq$df.prior
+  fit$var.prior <- sq$var.prior
+  
+  ## 5. Bound at the binomial (Poisson) variance -----------------------------
+  # test_contrast: hit <- which(vpost < 1); vpost[hit] <- 1; dfpost[hit] <- Inf
+  hit <- which(fit$var.post < 1)
+  if (bound == "msqrob") fit$var.post[hit] <- 1
+  # bound == "edgeR": glmQLFTest(poisson.bound = TRUE) leaves var.post as is,
+  # but never reports a p-value smaller than the plain Poisson (= binomial)
+  # LRT p-value. It applies to the same proteins (var.post < 1), but takes
+  # max(p_F, p_LRT) instead of replacing p_F, so it is more conservative.
+  
+  ## 6. Test -----------------------------------------------------------------
+  # test_contrast: Wald t = L'beta / sqrt(L'VL * vpost), t-dist on dfpost.
+  # glmQLFTest:    F = LR / var.post, where LR = deviance(reduced model
+  #                without the contrast) - deviance(full model), and
+  #                F ~ F(1, df.prior + df.residual).
+  # The contrast is padded with S zeros for the sample intercepts.
+  res <- edgeR::glmQLFTest(fit, contrast = c(rep(0, S), L),
+                           poisson.bound = (bound == "edgeR"))
+  # LR = dev(reduced) - dev(full) can come out as -1e-15 instead of 0 when the
+  # contrast estimate is exactly 0 (rounding). Clamp it, or sqrt(F) gives NaN.
+  F <- pmax(res$table$F, 0)
+  dfpost <- res$df.total               # glmQLFTest caps it at G * (2S - S - p)
+  p <- res$table$PValue
+  if (bound == "msqrob") {             # binomial LRT on Inf df for the hits
+    dfpost[hit] <- Inf
+    p[hit] <- pchisq(F[hit], df = 1, lower.tail = FALSE)
+  }
+  
+  ## 7. Output in the format of test_contrast() --------------------------------
+  # test_contrast: est <- sum(L * coef) (natural log-odds).
+  # edgeR reports log2 fold changes, so convert back to the natural log.
+  est <- res$table$logFC * log(2)
+  # Signed root of F: plays the role of the Wald t (t^2 = F)
+  t <- sign(est) * sqrt(F)
+  # edgeR has no SE; this is the SE that would give the same t
+  # (undefined when F = 0, i.e. no evidence at all: reported as NA)
+  se <- ifelse(F > 0, abs(est) / sqrt(F), NA_real_)
+  data.frame(est, se, df = dfpost, t, p,
+             LR = F * fit$var.post,    # unscaled LR statistic
+             var.post = fit$var.post)  # (bounded) posterior dispersion
+}
+```
+
 Functions to evaluate the methods.
 
 ```{r}
@@ -699,9 +805,24 @@ The following methods will be tested:
 14. Baseline with 0.1 prior + bound = FALSE + Pearson
 15. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins
 16. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + n_effective
-17. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + Base_CDR
-18. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + n_effective + Base_CDR
-19. Bernoulli at peptide level
+17. Baseline with 0.01 prior + bound = FALSE + Pearson + consider separated proteins + n_effective
+18. Baseline with 0.5 prior + bound = FALSE + Pearson + consider separated proteins + n_effective
+19. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + Base_CDR
+20. Baseline with 0.01 prior + bound = FALSE + Pearson + consider separated proteins + Base_CDR
+21. Baseline with 0.5 prior + bound = FALSE + Pearson + consider separated proteins + Base_CDR
+22. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + n_effective + Base_CDR
+23. Baseline with 0.01 prior + bound = FALSE + Pearson + consider separated proteins + n_effective + Base_CDR
+24. Baseline with 0.5 prior + bound = FALSE + Pearson + consider separated proteins + n_effective + Base_CDR
+25. Bernoulli at peptide level
+26. edgeR bound = msqrob, priorCount = 0.1
+27. edgeR bound = msqrob, priorCount = 0.01
+28. edgeR bound = msqrob, priorCount = 0.5
+29. edgeR bound = edgeR native, priorCount = 0.1
+30. edgeR bound = edgeR native, priorCount = 0.01
+31. edgeR bound = edgeR native, priorCount = 0.5
+32. edgeR NO bound, priorCount = 0.1
+33. edgeR NO bound, priorCount = 0.01
+34. edgeR NO bound, priorCount = 0.5
 
 ```{r}
 #Prepare variables for the main loop
@@ -722,6 +843,11 @@ firth <- function(type, test = "wald", bound = TRUE, disp = "deviance",
        lrt = if (test == "lrt") "firth" else NULL,
        bound = bound, disp = disp, separated = separated)
 }
+# edgeR methods
+edger <- function(priorCount = 0.1, bound = "msqrob") {
+  list(fitter = "edger", priorCount = priorCount, bound = bound)
+}
+
 
 methods <- list(
   # Baseline (msqrob2 reference and changes in prior)
@@ -751,17 +877,52 @@ methods <- list(
   baseline_pearson_nb_sep         = baseline(disp = "pearson", bound = FALSE,
                                              separated = TRUE),
   
-  baseline_pearson_nb_sep_neff    = baseline(disp = "pearson", bound = FALSE,
-                                             separated = TRUE, n_eff = TRUE),
+  baseline_pearson_nb_sep_neff_0.1    = baseline(priorCount = 0.1,disp = "pearson",
+                                                 bound = FALSE,separated = TRUE,
+                                                 n_eff = TRUE),
+  baseline_pearson_nb_sep_neff_0.01    = baseline(priorCount = 0.01,disp = "pearson",
+                                                 bound = FALSE,separated = TRUE,
+                                                 n_eff = TRUE),
+  baseline_pearson_nb_sep_neff_0.5    = baseline(priorCount = 0.5,disp = "pearson",
+                                                 bound = FALSE,separated = TRUE,
+                                                 n_eff = TRUE),
   
-  baseline_pearson_nb_sep_CDR     = baseline(disp = "pearson", bound = FALSE,
-                                             separated = TRUE, CDR = TRUE),
+  baseline_pearson_nb_sep_CDR_0.1     = baseline(priorCount = 0.1,disp = "pearson",
+                                             bound = FALSE, separated = TRUE, 
+                                             CDR = TRUE),
+  baseline_pearson_nb_sep_CDR_0.01     = baseline(priorCount = 0.01,disp = "pearson",
+                                                 bound = FALSE, separated = TRUE, 
+                                                 CDR = TRUE),
+  baseline_pearson_nb_sep_CDR_0.5     = baseline(priorCount = 0.5,disp = "pearson",
+                                                 bound = FALSE, separated = TRUE, 
+                                                 CDR = TRUE),
   
-  baseline_pearson_nb_sep_neff_CDR = baseline(disp = "pearson", bound = FALSE,
-                                              separated = TRUE, n_eff = TRUE, 
-                                              CDR = TRUE),
+  baseline_pearson_nb_sep_neff_CDR_0.1 = baseline(priorCount = 0.1,disp = "pearson",
+                                                  bound = FALSE, separated = TRUE, 
+                                                  n_eff = TRUE, CDR = TRUE),
+  baseline_pearson_nb_sep_neff_CDR_0.01 = baseline(priorCount = 0.01,
+                                                   disp ="pearson",
+                                                   bound = FALSE, separated = TRUE, 
+                                                   n_eff = TRUE, CDR = TRUE),
+  baseline_pearson_nb_sep_neff_CDR_0.5 = baseline(priorCount = 0.5,disp = "pearson",
+                                                  bound = FALSE, separated = TRUE, 
+                                                  n_eff = TRUE, CDR = TRUE),
   # Bernoulli
-  bernoulli = list(fitter = "bernoulli")
+  bernoulli = list(fitter = "bernoulli"),
+  
+  #edgeR 
+   # same bound rule as `reference`
+  edger_msqrob_0.1 = edger(bound = "msqrob", priorCount = 0.1),
+  edger_msqrob_0.01 = edger(bound = "msqrob", priorCount = 0.01), 
+  edger_msqrob_0.5 = edger(bound = "msqrob", priorCount = 0.5), 
+   # edgeR's native Poisson bound
+  edger_edgeR_0.1  = edger(bound = "edgeR", priorCount = 0.1),    
+  edger_edgeR_0.01  = edger(bound = "edgeR", priorCount = 0.01),
+  edger_edgeR_0.5  = edger(bound = "edgeR", priorCount = 0.5),
+   # no bound
+  edger_none_0.1   = edger(bound = "none", priorCount = 0.1),   
+  edger_none_0.01   = edger(bound = "none", priorCount = 0.01),  
+  edger_none_0.5   = edger(bound = "none", priorCount = 0.5)  
 )
 ```
 
@@ -773,6 +934,7 @@ run_method <- function(config, ds) {
          bayesglm  = run_bayesglm(config, ds),
          firth     = run_firth(config, ds),
          bernoulli = run_bernoulli(config, ds),
+         edger     = run_edger(config, ds),
          stop("unknown fitter: ", config$fitter)
   )
 }
@@ -914,9 +1076,29 @@ run_firth <- function(config, ds) {
 }
 ```
 
+```{r}
+# edgeR-based contrast (Poisson trick). Fits all proteins at once.
+run_edger <- function(config, ds) {
+  sim    <- ds$data
+  groups <- factor(sim$x)               # first level = reference group
+  design <- model.matrix(~ groups)
+  contrast <- c(0, 1)
+  
+  fit_time <- system.time({
+    res <- edger_contrast(Y = as.matrix(sim$y), n = sim$n, X = design,
+                          L = contrast, priorCount = config$priorCount,
+                          bound = config$bound)
+  })
+  
+  list(res  = res,
+       fits = vector("list", nrow(sim$y)),   # no per-protein fit objects
+       time = fit_time[["elapsed"]])
+}
+```
+
 Now run the grid:
 
-```{r}
+```{r, output: false}
 # Main loop
 
 results <- list()
