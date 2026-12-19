@@ -197,6 +197,7 @@ fit_peptide_glmer <- function(Z, x) {
 ```
 
 ```{r}
+# Build a data frame with useful variables for the evaluation metrics
 build_eval <- function(reslist, fitslist, n, truth, effect = NULL,
                        sparsity = NULL, beta = NULL, n_breaks = NULL) {
   # Stratum of n: exact values or bins built from n_breaks
@@ -228,6 +229,7 @@ build_eval <- function(reslist, fitslist, n, truth, effect = NULL,
 ```
 
 ```{r}
+# Calculate evaluation metrics for each method
 summarise_eval <- function(df, by = "Method") {
   fm <- function(x) if (all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)  
 
@@ -259,6 +261,7 @@ summarise_eval <- function(df, by = "Method") {
 ```
 
 ```{r}
+# Calculate AUC for a p-values ranking evaluation of the methods
 auc_eval <- function(df, by = "Method") {
   # Why: AUC measures how well p-values rank true effects ahead of null proteins.
   # It does not depend on any threshold or on the scale of the estimates, so it
@@ -283,30 +286,51 @@ auc_eval <- function(df, by = "Method") {
 
 
 ```{r}
+# Compute power and achieved FDR
 power_fdr <- function(res_list, is_null, effect, strata = NULL, alpha = 0.05) {
-  # strata: optional vector (e.g. n == 1 vs n > 1); NULL = no stratification
-  if (is.null(strata)) strata <- rep("all", length(is_null))
-  eff_types <- setdiff(unique(effect[!is_null]), NA)   # e.g. "moderate", "onoff"
 
-  do.call(rbind, lapply(names(res_list), function(m) {   # loop over methods
+  eff_types <- setdiff(unique(effect[!is_null]), NA)      # effect types to report power for
+  if (is.null(strata)) strata <- rep("all", length(is_null))
+  levs <- unique(c("all", as.character(strata)))          # always report an overall row
+
+  do.call(rbind, lapply(names(res_list), function(m) {    # loop over methods
     p <- res_list[[m]]$p
-    do.call(rbind, lapply(eff_types, function(e) {       # loop over effect types
-      do.call(rbind, lapply(unique(strata), function(s) { # loop over strata
-        # keep nulls + one effect type, inside one stratum
-        keep <- (is_null | effect == e) & strata == s
-        pk <- p[keep]; nk <- is_null[keep]
-        fdr <- p.adjust(pk, method = "BH")               # BH recomputed on this subset
-        sig <- which(fdr < alpha)                        # discoveries at nominal FDR
+
+    # BH computed ONCE on all proteins (nulls + all effect types, strata pooled)
+    # NA p-values stay NA and are not counted as tests by p.adjust
+    fdr <- p.adjust(p, method = "BH")
+
+    do.call(rbind, lapply(levs, function(s) {             # loop over strata
+
+      # Select proteins in this stratum ("all" = everything)
+      in_s <- s == "all" | (!is.na(strata) & strata == s)
+      f  <- fdr[in_s]                                     # adjusted p-values in stratum
+      nk <- is_null[in_s]                                 # truth in stratum
+      ef <- effect[in_s]                                  # effect type in stratum
+
+      # Discoveries at nominal FDR (NA adjusted p-values are never discoveries)
+      sig <- which(!is.na(f) & f < alpha)
+
+      # Achieved FDP: fraction of discoveries that are null (0 if no discoveries)
+      fdp <- if (length(sig)) mean(nk[sig]) else 0
+
+      do.call(rbind, lapply(eff_types, function(e) {      # loop over effect types
+
+        # True effects of this type in this stratum
+        alt <- !nk & !is.na(ef) & ef == e
+
         data.frame(
           Method      = m,
           effect      = e,
           stratum     = s,
-          N_null      = sum(nk),                           # nulls in the subset
-          N_alt       = sum(!nk),                          # true effects in the subset
-          Power_FDR   = mean(fdr[!nk] < alpha, na.rm = TRUE), # true effects detected
-          N_sig       = length(sig),                       # number of discoveries
-          FDP         = if (length(sig)) mean(nk[sig]) else 0, # false discoveries among them
-          Nominal_FDR = alpha                              # target to compare FDP with
+          N_null      = sum(nk),                          # null proteins in stratum
+          N_alt       = sum(alt),                         # true effects of this type
+          N_alt_noP   = sum(is.na(f[alt])),               # true effects with no p-value
+          # Power: detected / ALL true effects of this type (NA p-value = not detected)
+          Power_FDR   = mean(!is.na(f[alt]) & f[alt] < alpha),
+          N_sig       = length(sig),                      # discoveries (same for every effect row)
+          FDP         = fdp,                              # achieved FDP (same for every effect row)
+          Nominal_FDR = alpha                             # target to compare FDP against
         )
       }))
     }))
@@ -538,6 +562,8 @@ Power and FDR.
 ```{r}
 # Global (no strata)
 pf_all <- power_fdr(res_list, is_null, effect)
+
+knitr::kable(pf_all, digits = 3, row.names = FALSE)
 
 # Split n = 1 vs n > 1
 pf_n1 <- power_fdr(res_list, is_null, effect,
