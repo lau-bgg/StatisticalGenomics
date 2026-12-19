@@ -1038,3 +1038,12 @@ for (nm in c("summary_all", "summary_n", "power_all", "auc_all", "times_all")) {
   write.csv(get(nm), file.path("tables", paste0(nm, ".csv")), row.names = FALSE)
 }
 ```
+
+
+```{r}
+results = readRDS("results_by_scenario.rds")
+```
+
+
+
+
