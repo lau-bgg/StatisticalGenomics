@@ -1472,6 +1472,31 @@ ggplot(filter(power_RQ1, stratum == "all"),
   theme_bw()
 ```
 
+#### Bias and AUC
+
+```{r}
+est_df <- eval_all %>%      
+  filter(effect == "moderate", is.finite(est), Method %in% RQ1_methods) %>%      
+  mutate(err_signed = sign(beta) * (est - beta)) %>%      
+  group_by(scenario, Method) %>%      
+  summarise(Bias = mean(err_signed, na.rm = TRUE),                          
+            SD_err = sd(err_signed, na.rm = TRUE),              
+            .groups = "drop")    
+
+# Bias with ± 1 SD   
+ggplot(est_df, aes(Method, Bias)) +      
+  geom_pointrange(aes(ymin = Bias - SD_err, ymax = Bias + SD_err)) +      
+  geom_hline(yintercept = 0, colour = "red", linetype = 2) +      
+  coord_flip() +    
+  facet_wrap(~ scenario, nrow = 1) +      
+  labs(x = NULL, y = "Signed bias (moderate effects)") +    
+  theme_bw()    
+
+# AUC (threshold-free, comparable between Wald and LRT)  
+bar_plot(filter(auc_RQ1, nstrat == "all"), "AUC", "AUC") +      
+  coord_flip(ylim = c(0.5, 1))
+```
+
 ### Evaluation of RQ2 methods
 
 ```{r}
@@ -1618,6 +1643,56 @@ ggplot(filter(power_RQ2, stratum == "all"),
   theme_bw()
 ```
 
+#### Bias and AUC
+
+```{r}
+est_df <- eval_all %>%   
+  filter(effect == "moderate", is.finite(est), Method %in% RQ2_methods) %>%   
+  mutate(err_signed = sign(beta) * (est - beta)) %>%   
+  group_by(scenario, Method) %>%   
+  summarise(Bias = mean(err_signed, na.rm = TRUE),             
+            SD_err = sd(err_signed, na.rm = TRUE), 
+            .groups = "drop")  
+
+# Bias with ± 1 SD  
+ggplot(est_df, aes(Method, Bias)) +   
+  geom_pointrange(aes(ymin = Bias - SD_err, ymax = Bias + SD_err)) +   
+  geom_hline(yintercept = 0, colour = "red", linetype = 2) +   
+  coord_flip() + 
+  facet_wrap(~ scenario, nrow = 1) +   
+  labs(x = NULL, y = "Signed bias (moderate effects)") + 
+  theme_bw()  
+
+# AUC (threshold-free, comparable between Wald and LRT) 
+bar_plot(filter(auc_RQ2, nstrat == "all"), "AUC", "AUC") +   
+  coord_flip(ylim = c(0.5, 1))
+```
+
+Repeat bias plot without Bernoulli.
+
+```{r}
+est_df <- eval_all %>%   
+  filter(effect == "moderate", is.finite(est), Method %in% RQ2_methods, Method != "bernoulli") %>%   
+  mutate(err_signed = sign(beta) * (est - beta)) %>%   
+  group_by(scenario, Method) %>%   
+  summarise(Bias = mean(err_signed, na.rm = TRUE),             
+            SD_err = sd(err_signed, na.rm = TRUE), 
+            .groups = "drop")  
+
+# Bias with ± 1 SD  
+ggplot(est_df, aes(Method, Bias)) +   
+  geom_pointrange(aes(ymin = Bias - SD_err, ymax = Bias + SD_err)) +   
+  geom_hline(yintercept = 0, colour = "red", linetype = 2) +   
+  coord_flip() + 
+  facet_wrap(~ scenario, nrow = 1) +   
+  labs(x = NULL, y = "Signed bias (moderate effects)") + 
+  theme_bw()  
+
+# AUC (threshold-free, comparable between Wald and LRT) 
+bar_plot(filter(auc_RQ2, nstrat == "all"), "AUC", "AUC") +   
+  coord_flip(ylim = c(0.5, 1))
+```
+
 ### Evaluation of RQ3 methods
 
 ```{r}
@@ -1756,6 +1831,28 @@ ggplot(filter(power_RQ3, stratum == "all"),
   geom_col(position = "dodge") + coord_flip() +
   facet_wrap(~ scenario, nrow = 1) +
   labs(x = NULL, y = "FDP at 5% FDR", fill = "Effect") + theme_bw()
+```
+
+#### Bias and AUC
+
+```{r}
+est_df <- eval_all %>%
+  filter(effect == "moderate", is.finite(est), Method %in% RQ3_methods) %>%
+  mutate(err_signed = sign(beta) * (est - beta)) %>%
+  group_by(scenario, Method) %>%
+  summarise(Bias = mean(err_signed, na.rm = TRUE),
+            SD_err = sd(err_signed, na.rm = TRUE), .groups = "drop")
+
+# Bias with ± 1 SD 
+ggplot(est_df, aes(Method, Bias)) +
+  geom_pointrange(aes(ymin = Bias - SD_err, ymax = Bias + SD_err)) +
+  geom_hline(yintercept = 0, colour = "red", linetype = 2) +
+  coord_flip() + facet_wrap(~ scenario, nrow = 1) +
+  labs(x = NULL, y = "Signed bias (moderate effects)") + theme_bw()
+
+# AUC (threshold-free, comparable between Wald and LRT)
+bar_plot(filter(auc_RQ3, nstrat == "all"), "AUC", "AUC") +
+  coord_flip(ylim = c(0.5, 1))
 ```
 
 ```{r}
