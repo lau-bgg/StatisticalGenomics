@@ -342,6 +342,7 @@ power_fdr <- function(res_list, is_null, effect, strata = NULL, alpha = 0.05) {
 check_invariance <- function(y, n, groups, lv = levels(factor(groups)),
                              disp = "pearson", bound = TRUE, exclude_sep = TRUE,
                              priorCount = 0.1, tol = 1e-6) {
+  stopifnot(length(lv) == 2)                           # contrast needs exactly two groups
   # y: proteins x samples counts; n: peptides per protein; groups: sample labels
   # Contrast of interest is always lv[2] - lv[1] on the logit scale
   groups <- factor(groups, levels = lv)
@@ -362,18 +363,21 @@ check_invariance <- function(y, n, groups, lv = levels(factor(groups)),
   })
 
   ref <- res$treat_ref1                                # compare everything to coding 1
+  safe_max <- function(x) if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+
   out <- do.call(rbind, lapply(names(res)[-1], function(k) {
     r <- res[[k]]
     data.frame(
-      coding      = k,
-      max_diff_est = max(abs(r$est - ref$est), na.rm = TRUE),   # estimate
-      max_diff_se  = max(abs(r$se  - ref$se),  na.rm = TRUE),   # standard error
-      max_diff_p   = max(abs(r$p   - ref$p),   na.rm = TRUE),   # p-value
-      n_diff_prot  = sum(abs(r$p - ref$p) > tol, na.rm = TRUE), # proteins above tolerance
+      coding       = k,
+      max_diff_est = safe_max(abs(r$est - ref$est)),
+      max_diff_se  = safe_max(abs(r$se  - ref$se)),
+      max_diff_p   = safe_max(abs(r$p   - ref$p)),
+      n_diff_prot  = sum(abs(r$p - ref$p) > tol, na.rm = TRUE),
+      n_na_mismatch = sum(is.na(r$p) != is.na(ref$p)),   # NA in one coding but not the other
       n_prot       = sum(!is.na(ref$p))
     )
   }))
-  list(summary = out, results = res)                   # keep per-protein results too
+  list(summary = out, results = res)
 }
 ```
 
