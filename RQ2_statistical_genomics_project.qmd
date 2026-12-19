@@ -203,7 +203,7 @@ build_eval <- function(reslist, fitslist, n, truth, effect = NULL,
     data.frame(
       Method   = m,
       prot     = seq_along(n),
-      n        = n,                              # n ORIGINAL, igual para todos los métodos
+      n        = n,          # n ORIGINAL, igual para todos los métodos
       nstrat   = ifelse(n == 1, "n=1", "n>1"),
       sparsity = if (is.null(sparsity)) NA else sparsity,
       effect   = if (is.null(effect)) ifelse(truth, "alt", "null") else effect,

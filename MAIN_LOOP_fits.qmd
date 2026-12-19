@@ -115,6 +115,27 @@ fit_ext <- function(y, n, X, groups, priorCount = 0.1) {
 ```
 
 ```{r}
+# Bayesglm.fit function extended:
+
+fit_bayes_ext <- function(y, n, X, groups, scaled = TRUE) {
+  f <- suppressWarnings(
+    arm::bayesglm.fit(X, cbind(y, n - y), family = binomial(),
+                      intercept = TRUE, scaled = scaled))
+  r  <- f$rank
+  mu <- f$fitted.values
+  
+  # vcov includes the prior information (not computed as in fit_ext)
+  # Also added disp_pearson adapted for bayesglm
+  list(coef         = f$coefficients,
+       vcov         = chol2inv(f$qr$qr[seq_len(r), seq_len(r)]),
+       dispersion   = f$deviance / f$df.residual,
+       disp_pearson = sum(f$prior.weights * (f$y - mu)^2 / (mu * (1 - mu))) / f$df.residual,
+       df           = f$df.residual,
+       separated    = detect_separation(y, n, groups))
+}
+```
+
+```{r}
 ## This function is a slightly extended version of test_contrast()
 # It moderate dispersions with empirical Bayes and run contrast t-tests across proteins, also consider dispersion type, and the possibility to exclude separated
 test_contrast_ext <- function(fits, L, disp = "deviance", bound = TRUE, exclude_sep = FALSE) {
@@ -184,8 +205,8 @@ fit_peptide_glmer <- function(Z, x) {
     
     # Convert matrix to long format (one row per peptide and sample)
     df_long <- data.frame(
-      D       = as.vector(z_use),                              # Binary detection indicator (0/1)
-      group   = rep(x, each = npep_use),                       # Group indicator repeated per peptide
+      D       = as.vector(z_use),      # Binary detection indicator (0/1)
+      group   = rep(x, each = npep_use), # Group indicator repeated per peptide
       peptide = factor(rep(seq_len(npep_use), times = nSamples)), # Peptide random-effect factor
       sample  = factor(rep(seq_len(nSamples), each = npep_use))   # Sample random-effect factor
     )
@@ -352,7 +373,7 @@ protein_diagnostics <- function(y, n, Z, X, groups) {
 }
 ```
 
-## Create simulated dataset
+## Create simulated datasets
 
 ```{r}
 numProts = 2000
@@ -420,5 +441,255 @@ saveRDS(simulated_list, "all_datasets_list.rds")
 ```
 
 ```{r}
-all_datasets_list = readRDS("all_datasets_list.rds")
+simulated_list = readRDS("all_datasets_list.rds")
+```
+
+## GRID to test all methods
+
+Here we will test all the following methods in the previously simulated datasets and evaluate the performance of every method with the metrics.
+
+The following methods will be tested:
+
+1.  Baseline with 0.1 prior + bound = True + deviance (msqrob2 reference/default method)
+2.  Baseline with 0.01 prior
+3.  Baseline with 0.5 prior
+4.  Bayesglm (Cauchy) with scaled = True
+5.  Bayesglm with scaled = False
+6.  Firth with MPL-Jeffreys
+7.  Firth with AS-means
+8.  Baseline with 0.1 prior + bound = True + Pearson
+9.  Baseline with 0.1 prior + bound = FALSE + Pearson
+10. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins
+11. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + n_effective
+12. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + Base_CDR
+13. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + n_effective + Base_CDR
+14. Bernoulli at peptide level
+
+```{r}
+#Prepare variables for the main loop
+
+# Define standard parameters of baseline
+baseline <- function(priorCount = 0.1, bound = TRUE, disp = "deviance",
+                     separated = FALSE, n_eff = FALSE, CDR = FALSE) {
+  list(fitter = "baseline", priorCount = priorCount, bound = bound,
+       disp = disp, separated = separated, n_eff = n_eff, CDR = CDR)
+}
+
+methods <- list(
+  # Baseline (msqrob2 reference and changes in prior)
+  reference      = baseline(),
+  baseline_p0.01 = baseline(priorCount = 0.01),
+  baseline_p0.5  = baseline(priorCount = 0.5),
+  
+  # Cauchy
+  bayesglm_scaled   = list(fitter = "bayesglm", scaled = TRUE, bound = TRUE, 
+                           disp = "deviance", separated = FALSE),
+  bayesglm_unscaled = list(fitter = "bayesglm", scaled = FALSE, bound = TRUE, 
+                           disp = "deviance", separated = FALSE),
+  
+  # Firth
+  firth_mpl     = list(fitter = "firth", type = "MPL_Jeffreys"),
+  firth_as_mean = list(fitter = "firth", type = "AS_mean"),
+  
+  # Baseline variants for dispersion analysis
+  baseline_pearson_b              = baseline(disp = "pearson"),
+  baseline_pearson_nb             = baseline(disp = "pearson", bound = FALSE),
+  baseline_pearson_nb_sep         = baseline(disp = "pearson", bound = FALSE,
+                                             separated = TRUE),
+  
+  baseline_pearson_nb_sep_neff    = baseline(disp = "pearson", bound = FALSE,
+                                             separated = TRUE, n_eff = TRUE),
+  
+  baseline_pearson_nb_sep_CDR     = baseline(disp = "pearson", bound = FALSE,
+                                             separated = TRUE, CDR = TRUE),
+  
+  baseline_pearson_nb_sep_neff_CDR = baseline(disp = "pearson", bound = FALSE,
+                                              separated = TRUE, n_eff = TRUE, 
+                                              CDR = TRUE),
+  # Bernoulli
+  bernoulli = list(fitter = "bernoulli")
+)
+```
+
+```{r}
+# Main function, will call different functions for each fitter
+run_method <- function(config, ds) {
+  switch(config$fitter,
+         baseline  = run_baseline(config, ds),
+         bayesglm  = run_bayesglm(config, ds),
+         firth     = run_firth(config, ds),
+         bernoulli = run_bernoulli(config, ds),
+         stop("unknown fitter: ", config$fitter)
+  )
+}
+```
+
+Functions for each method:
+
+```{r}
+run_baseline <- function(config, ds) {
+  sim    <- ds$data
+  groups <- factor(sim$x)               # first level = reference group
+  design <- model.matrix(~ groups)
+  
+  # CDR covariate (always computed from the original counts)
+  if (config$CDR) {
+    cdr    <- colSums(sim$y) / sum(sim$n)
+    design <- cbind(design, cdr = cdr)
+  }
+  
+  # Contrast of interest: group effect; 0 for any extra covariate (CDR)
+  contrast <- c(0, 1, rep(0, ncol(design) - 2))
+  
+  # Original or effective counts/trials
+  if (config$n_eff) {
+    counts <- sim$y_eff
+    trials <- sim$n_eff
+  } else {
+    counts <- sim$y
+    trials <- sim$n
+  }
+  
+  # Fit one model per protein
+  fit_time <- system.time({
+    fits <- lapply(seq_len(nrow(counts)), function(i)
+      fit_ext(counts[i, ], trials[i], design, groups, config$priorCount))
+  })
+  
+  # Contrast test (disp, bound and exclude_sep only affect this step)
+  res <- test_contrast_ext(fits, contrast,
+                           disp        = config$disp,
+                           bound       = config$bound,
+                           exclude_sep = config$separated)
+  
+  list(res = res, fits = fits, time = fit_time[["elapsed"]])
+}
+```
+
+```{r}
+# Bernoulli (peptide-level GLMM) 
+run_bernoulli <- function(config, ds) {
+  sim      <- ds$data
+  fit_time <- system.time({
+    res <- fit_peptide_glmer(sim$Z, sim$x)
+    })
+  
+  if (is.null(res$df)) res$df <- rep(NA_real_, length(res$p))
+  
+  list(res  = res,
+       fits = vector("list", length(sim$Z)),   # no per-protein fits available
+       time = fit_time[["elapsed"]])
+}
+
+```
+
+```{r}
+#bayesglm
+run_bayesglm <- function(config, ds) {
+  sim    <- ds$data
+  groups <- factor(sim$x)               # first level = reference group
+  design <- model.matrix(~ groups)
+  
+  # Contrast of interest: group effect
+  contrast <- c(0, 1, rep(0, ncol(design) - 2))
+  
+  # Fit one model per protein
+  fit_time <- system.time({
+    fits <- lapply(seq_len(nrow(sim$y)), function(i)
+      fit_bayes_ext(y = sim$y[i, ], n = sim$n[i], X = design, 
+                    groups = groups, 
+                    scaled = config$scaled))
+  })
+  
+  # Contrast test (disp, bound and exclude_sep only affect this step)
+  res <- test_contrast_ext(fits, contrast,
+                           disp        = config$disp,
+                           bound       = config$bound,
+                           exclude_sep = config$separated)
+  
+  list(res = res, fits = fits, time = fit_time[["elapsed"]])
+}
+```
+
+```{r}
+#firth
+
+```
+
+Now run the grid:
+
+```{r}
+# Main loop
+
+results <- list()
+
+for (scenario_name in names(simulated_list)) {
+  ds <- simulated_list[[scenario_name]]
+  message("Scenario: ", scenario_name)
+  
+  method_results <- list()
+  
+  # Inner loop: one iteration per method 
+  for (method_name in names(methods)) {
+    config <- methods[[method_name]]
+    message("Method: ", method_name)
+    
+    # Fit (a failing method is skipped instead of stopping the loop)
+    run <- tryCatch(
+      run_method(config, ds),
+      error = function(e) {
+        message("FAILED: ", method_name, ": ", conditionMessage(e))
+        NULL
+      }
+    )
+    if (is.null(run)){
+      next
+    } 
+    
+    res_list[[method_name]]  <- run$res
+    fits_list[[method_name]] <- run$fits
+    method_info[[method_name]] <- list(config = methods[[method_name]],
+                                       time   = run$time)
+    
+  }
+  
+  eval_df  <- build_eval(res_list, fits_list, 
+                         n = ds$parameters$n_pep, 
+                         truth = ds$data$truth,
+                         effect = ds$parameters$effect, 
+                         beta = ds$parameters$beta)
+  eval_df$scenario <- scenario_name
+  
+  power_df <- power_fdr(res_list, 
+                        is_null = !ds$data$truth, 
+                        effect = ds$parameters$effect,
+                        strata = ifelse(ds$parameters$n_pep == 1, "n=1", "n>1"))
+  power_df$scenario <- scenario_name
+  
+  # Dispersion diagnostics (independent of the methods)
+  groups  <- factor(ds$data$x)
+  diag_df <- protein_diagnostics(ds$data$y, ds$data$n, ds$data$Z,
+                                 model.matrix(~ groups), groups)
+  diag_df$effect   <- ds$parameters$effect
+  diag_df$scenario <- scenario_name
+  
+  # Times table
+  times_df <- data.frame(scenario = scenario_name,
+                         Method   = names(method_info),
+                         elapsed  = vapply(method_info, `[[`, numeric(1), "time"),
+                         row.names = NULL)
+  
+  # Store everything for this scenario
+  results[[scenario_name]] <- list(
+    methods     = method_info,   # config + time per method
+    res         = res_list,      # contrast tables per method
+    fits        = fits_list,     # per-protein fits per method
+    eval        = eval_df,
+    power       = power_df,
+    diagnostics = diag_df,
+    times       = times_df
+  )
+}
+
+saveRDS(results, "results_by_scenario.rds")
 ```
