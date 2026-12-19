@@ -9,7 +9,7 @@ editor: visual
 
 ```{r}
 # Run to install not installed packages.
-libs = c("msqrob2","QFeatures","limma","arm","brglm2", "logistf","lme4","dplyr")
+libs = c("msqrob2","QFeatures","limma","arm","brglm2", "logistf","lme4","dplyr","ggplot2")
 
 if (!requireNamespace("BiocManager", quietly = TRUE)) {
   install.packages("BiocManager")
@@ -1037,13 +1037,248 @@ for (nm in c("summary_all", "summary_n", "power_all", "auc_all", "times_all")) {
   saveRDS(get(nm), file.path("tables", paste0(nm, ".rds")))
   write.csv(get(nm), file.path("tables", paste0(nm, ".csv")), row.names = FALSE)
 }
+saveRDS(eval_all, "tables/eval_all.rds")
+saveRDS(diag_all, "tables/diag_all.rds")
 ```
 
+## RESULTS OF SIMULATED DATA
 
 ```{r}
-results = readRDS("results_by_scenario.rds")
+#results = readRDS("results_by_scenario.rds")
+simulated_list = readRDS("all_datasets_list.rds")
+summary_all <- readRDS("tables/summary_all.rds")
+summary_n   <- readRDS("tables/summary_n.rds")
+power_all   <- readRDS("tables/power_all.rds")
+auc_all     <- readRDS("tables/auc_all.rds")
+times_all   <- readRDS("tables/times_all.rds")
+eval_all    <- readRDS("tables/eval_all.rds")
+diag_all    <- readRDS("tables/diag_all.rds")
 ```
 
+```{r}
+#Common function for bar_plots
+bar_plot <- function(df, y, ylab, hline = NULL, fill = NULL) {
+  p <- ggplot(df, aes(x = Method, y = .data[[y]], fill = fill)) +
+    geom_col() +
+    coord_flip() +
+    facet_wrap(~ scenario, nrow = 1) +
+    labs(x = NULL, y = ylab) +
+    theme_bw() +
+    theme(legend.position = "none")
+  if (!is.null(hline)) p <- p + geom_hline(yintercept = hline, colour = "red", linetype = 2)
+  p
+}
+```
 
+```{r}
+bar_plot(summary_all, "Type1_05", "Type I error at 0.05", hline = 0.05)
 
+```
 
+```{r}
+# Split by n = 1 vs n > 1 (fill by stratum, dodge)
+ggplot(summary_n, aes(Method, Type1_05, fill = nstrat)) +
+  geom_col(position = "dodge") + coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  geom_hline(yintercept = 0.05, colour = "red", linetype = 2) +
+  labs(x = NULL, y = "Type I error at 0.05", fill = NULL) + theme_bw()
+
+```
+
+```{r}
+# Power at nominal FDR, by effect type (stratum "all")
+ggplot(filter(power_all, stratum == "all"),
+       aes(Method, Power_FDR, fill = effect)) +
+  geom_col(position = "dodge") + coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = NULL, y = "Power at 5% FDR", fill = "Effect") + theme_bw()
+
+# AUC (threshold-free, comparable between Wald and LRT)
+bar_plot(filter(auc_all, nstrat == "all"), "AUC", "AUC") +
+  coord_flip(ylim = c(0.5, 1))
+```
+
+```{r}
+fdp_df <- power_all %>%
+  filter(stratum == "all") %>%
+  distinct(scenario, Method, FDP, N_sig)
+
+bar_plot(fdp_df, "FDP", "Achieved FDP (nominal = 0.05)", hline = 0.05)
+```
+
+```{r}
+est_df <- eval_all %>%
+  filter(effect == "moderate", is.finite(est)) %>%
+  mutate(err_signed = sign(beta) * (est - beta)) %>%
+  group_by(scenario, Method) %>%
+  summarise(Bias = mean(err_signed, na.rm = TRUE),
+            SD_err = sd(err_signed, na.rm = TRUE), .groups = "drop")
+
+# Bias with ± 1 SD (points + error bars are clearer than bars here)
+ggplot(est_df, aes(Method, Bias)) +
+  geom_pointrange(aes(ymin = Bias - SD_err, ymax = Bias + SD_err)) +
+  geom_hline(yintercept = 0, colour = "red", linetype = 2) +
+  coord_flip() + facet_wrap(~ scenario, nrow = 1) +
+  labs(x = NULL, y = "Signed bias (moderate effects)") + theme_bw()
+```
+
+```{r}
+# Separated proteins are excluded; zeros are kept and reported separately
+diag_ok <- diag_all %>%
+  filter(!sep, is.finite(disp_pear)) %>%
+  mutate(disp_plot = pmax(disp_pear, 0.01))   # floor at 0.01 only for the log-scale plots
+
+# ---- 1. How many proteins have exactly zero Pearson dispersion ----
+zero_table <- diag_ok %>%
+  group_by(scenario, n) %>%
+  summarise(n_prot   = dplyr::n(),
+            n_zero   = sum(disp_pear == 0),
+            pct_zero = round(100 * n_zero / n_prot, 1),
+            .groups = "drop") %>%
+  filter(n_zero > 0)
+knitr::kable(zero_table)
+
+# ---- 2. Median dispersion per scenario (zeros included) ----
+disp_summary <- diag_ok %>%
+  group_by(scenario) %>%
+  summarise(med_pear  = median(disp_pear, na.rm = TRUE),
+            med_dev   = median(disp_dev,  na.rm = TRUE),
+            frac_below1 = mean(disp_pear < 1, na.rm = TRUE),
+            frac_zero   = mean(disp_pear == 0, na.rm = TRUE),
+            .groups = "drop")
+knitr::kable(disp_summary, digits = 3)
+
+# ---- 3. Dispersion vs number of peptides (red line = binomial value 1) ----
+# Note: values of exactly 0 are drawn at 0.01
+ggplot(diag_ok, aes(factor(n), disp_plot)) +
+  geom_boxplot() +
+  scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = "Number of peptides", y = "Pearson dispersion (log10)",
+       caption = "Zero dispersion values are shown at 0.01") +
+  theme_bw()
+
+# ---- 4. Distribution of Pearson dispersion by scenario ----
+ggplot(diag_ok, aes(disp_plot)) +
+  geom_histogram(bins = 40, fill = "steelblue", colour = "white") +
+  scale_x_log10() +
+  geom_vline(xintercept = 1, colour = "red", linetype = 2) +
+  facet_wrap(~ scenario, scales = "free_y") +
+  labs(x = "Pearson dispersion (log10)", y = "Number of proteins",
+       caption = "Zero dispersion values are shown at 0.01") +
+  theme_bw()
+
+# ---- 5. Candidate drivers of dispersion (n > 1) ----
+diag_multi <- filter(diag_ok, n > 1)
+
+ggplot(diag_multi, aes(frac_always, disp_plot)) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(se = FALSE) +
+  scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = "Fraction of always-detected peptides", y = "Pearson dispersion (log10)") +
+  theme_bw()
+
+ggplot(diag_multi, aes(pep_het, disp_plot)) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(se = FALSE) +
+  scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = "Peptide heterogeneity (SD of detection rates)", y = "Pearson dispersion (log10)") +
+  theme_bw()
+
+# ---- 6. Correlation with log dispersion (zeros excluded, log(0) = -Inf) ----
+diag_multi %>%
+  filter(disp_pear > 0) %>%
+  group_by(scenario) %>%
+  summarise(cor_frac_always = cor(frac_always, log(disp_pear), use = "complete.obs"),
+            cor_pep_het     = cor(pep_het,     log(disp_pear), use = "complete.obs"),
+            .groups = "drop") %>%
+  knitr::kable(digits = 3)
+```
+
+```{r}
+inv_all <- do.call(rbind, lapply(names(simulated_list), function(s) {
+  d   <- simulated_list[[s]]$data
+  out <- check_invariance(d$y, d$n, groups = d$x)$summary
+  out$scenario <- s
+  out
+}))
+knitr::kable(inv_all, digits = 8)
+```
+
+```{r}
+times_all %>%
+  group_by(Method) %>% summarise(elapsed = mean(elapsed)) %>%
+  ggplot(aes(reorder(Method, elapsed), elapsed)) +
+  geom_col() + coord_flip() + scale_y_log10() +
+  labs(x = NULL, y = "Mean fitting time (s, log10)") + theme_bw()
+```
+
+```{r}
+ggplot(summary_all, aes(Type1_05, Power_05, colour = Method)) +
+  geom_point(size = 2) +
+  geom_vline(xintercept = 0.05, linetype = 2) +
+  facet_wrap(~ scenario) + theme_bw()
+```
+
+Check for results specifically in separated proteins
+
+```{r}
+# One row per protein and scenario: separation status from the baseline diagnostics
+sep_ref <- diag_all %>% select(scenario, prot, sep_ref = sep)
+
+eval_sep <- eval_all %>%
+  left_join(sep_ref, by = c("scenario", "prot")) %>%
+  mutate(sep_group = ifelse(sep_ref, "Separated", "Not separated"))
+
+# How many proteins are separated per scenario (and by effect type)
+eval_sep %>%
+  filter(Method == "reference") %>%
+  count(scenario, effect, sep_group) %>%
+  tidyr::pivot_wider(names_from = sep_group, values_from = n, values_fill = 0)
+```
+
+```{r}
+sep_only <- filter(eval_sep, sep_group == "Separated")
+
+summarise_eval(sep_only, c("scenario", "Method"))   # Type I, power, FracNoP...
+auc_eval(sep_only, c("scenario", "Method"))         # ranking quality
+```
+
+```{r}
+# Power (p < 0.05) among separated true effects, by method
+sum_sep <- summarise_eval(sep_only, c("scenario", "Method"))
+
+ggplot(sum_sep, aes(Method, Power_05)) +
+  geom_col() + coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = NULL, y = "Power at p < 0.05 (separated proteins only)") +
+  theme_bw()
+
+# Separated vs not separated side by side
+by_sep <- summarise_eval(eval_sep, c("scenario", "Method", "sep_group"))
+
+ggplot(by_sep, aes(Method, Power_05, fill = sep_group)) +
+  geom_col(position = "dodge") + coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = NULL, y = "Power at p < 0.05", fill = NULL) +
+  theme_bw()
+
+# Type I error, same layout (watch N_null: may be tiny)
+ggplot(by_sep, aes(Method, Type1_05, fill = sep_group)) +
+  geom_col(position = "dodge") + coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  geom_hline(yintercept = 0.05, colour = "red", linetype = 2) +
+  labs(x = NULL, y = "Type I error at 0.05", fill = NULL) +
+  theme_bw()
+
+# AUC separated vs not
+auc_sep <- auc_eval(eval_sep, c("scenario", "Method", "sep_group"))
+ggplot(auc_sep, aes(Method, AUC, fill = sep_group)) +
+  geom_col(position = "dodge") + coord_flip(ylim = c(0.5, 1)) +
+  facet_wrap(~ scenario, nrow = 1) + theme_bw()
+```
