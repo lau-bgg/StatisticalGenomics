@@ -761,6 +761,12 @@ simulated_list = lapply(names(scenarios), function(name) {
 
   full_parameters = c(base_parameters, scenarios[[name]], list(scenario = name))
   
+  # Sparsity by design (alpha): High = low detection probability
+  full_parameters$sparsity = cut(plogis(full_parameters$alpha),
+                                 breaks = c(0, 0.25, 0.75, 1),
+                                 labels = c("High", "Medium", "Low"),
+                                 include.lowest = TRUE)
+  
   set.seed(full_parameters$random_seed) # Same seed for all simulations
   data = simulate_dataset_eff(nProt = full_parameters$numProts, 
                               nPerGroup = full_parameters$numPerGroup, 
@@ -774,7 +780,6 @@ simulated_list = lapply(names(scenarios), function(name) {
   result
 })
 names(simulated_list) = names(scenarios)
-
 
 saveRDS(simulated_list, "all_datasets_list.rds")
 ```
@@ -1098,10 +1103,10 @@ run_edger <- function(config, ds) {
 
 Now run the grid:
 
-```{r, output: false}
-# Main loop
+```{r}
+# Main loop: fits
 
-results <- list()
+fit_results <- list()
 
 for (scenario_name in names(simulated_list)) {
   ds <- simulated_list[[scenario_name]]
@@ -1140,10 +1145,37 @@ for (scenario_name in names(simulated_list)) {
     next   # nothing to evaluate
   }
   
+  # Store the fits for this scenario
+  fit_results[[scenario_name]] <- list(
+    methods = method_info,   # config + time per method
+    res     = res_list,      # contrast tables per method
+    fits    = fits_list      # per-protein fits per method
+  )
+}
+
+saveRDS(fit_results, "fit_results.rds")
+```
+
+Evaluate the outcome of each method.
+
+```{r}
+# Main loop: evaluation
+
+results <- list()
+
+for (scenario_name in names(fit_results)) {
+  ds <- simulated_list[[scenario_name]]
+  message("Scenario: ", scenario_name)
+  
+  res_list    <- fit_results[[scenario_name]]$res
+  fits_list   <- fit_results[[scenario_name]]$fits
+  method_info <- fit_results[[scenario_name]]$methods
+  
   eval_df  <- build_eval(res_list, fits_list, 
                          n = ds$parameters$n_pep, 
                          truth = ds$data$truth,
                          effect = ds$parameters$effect, 
+                         sparsity = sparsity_vec,
                          beta = ds$parameters$beta)
   eval_df$scenario <- scenario_name
   
@@ -1216,6 +1248,8 @@ diag_all$scenario <- factor(diag_all$scenario, levels = names(simulated_list))
 # Summaries
 summary_all <- summarise_eval(eval_all, c("scenario", "Method"))
 summary_n   <- summarise_eval(eval_all, c("scenario", "Method", "nstrat"))
+summary_npep <- summarise_eval(eval_all, c("scenario", "Method", "nbin"))
+summary_sparsity <- summarise_eval(eval_all, c("scenario", "Method", "sparsity"))
 
 # Save: light tables (without fits, which are heavy)
 dir.create("tables", showWarnings = FALSE)
@@ -1229,6 +1263,8 @@ saveRDS(diag_all, "tables/diag_all.rds")
 
 ## RESULTS OF SIMULATED DATA
 
+### Evaluation of RQ1 methods
+
 ```{r}
 #results = readRDS("results_by_scenario.rds")
 simulated_list = readRDS("all_datasets_list.rds")
@@ -1239,6 +1275,25 @@ auc_all     <- readRDS("tables/auc_all.rds")
 times_all   <- readRDS("tables/times_all.rds")
 eval_all    <- readRDS("tables/eval_all.rds")
 diag_all    <- readRDS("tables/diag_all.rds")
+```
+
+```{r}
+# Filter by methods related to separation problem (RQ1)
+RQ1_methods = c("reference", "baseline_p0.01", "baseline_p0.5", "bayesglm_scaled", "bayesglm_unscaled", "baseline_lrt", "firth_mpl_wald", "firth_as_mean_wald", "firth_logistf_wald", "firth_mpl_lrt", "firth_as_mean_lrt", "firth_logistf_lrt")
+
+summary_RQ1 <- summary_all[summary_all$Method %in% RQ1_methods, ]
+summary_n_RQ1   <- summary_n[summary_n$Method %in% RQ1_methods, ]
+power_RQ1   <- power_all[power_all$Method %in% RQ1_methods, ]
+auc_RQ1     <- auc_all[auc_all$Method %in% RQ1_methods, ]
+times_RQ1   <- times_all[times_all$Method %in% RQ1_methods, ]
+eval_RQ1    <- eval_all[eval_all$Method %in% RQ1_methods, ]
+diag_RQ1    <- diag_all[diag_all$Method %in% RQ1_methods, ]
+```
+
+#### Type I error stratified by number of peptides and sparsity
+
+```{r}
+
 ```
 
 ```{r}

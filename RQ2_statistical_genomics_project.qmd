@@ -508,7 +508,7 @@ fits_sim_map <- list(
   res_GLMER = vector("list", n_prot)
 )
 
-ev <- build_eval(res_list, fits_sim_map, npep, sim$truth, effect, sparsity, beta)
+ev <- build_eval(res_list, fits_sim_map, n_pep, sim$truth, effect, sparsity, beta)
 ev$Method <- factor(ev$Method, levels = names(res_list))
 
 summarise_eval(ev)                              # global
