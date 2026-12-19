@@ -343,57 +343,61 @@ fit_peptide_glmer <- function(Z, x) {
   nProt <- length(Z)     # Total number of proteins
   nSamples <- length(x)  # Total number of samples across groups
   
+  na_row <- function() data.frame(est = NA_real_, se = NA_real_, df = NA_real_, t = NA_real_, p = NA_real_)
+  
   # Fit the model per protein and stack all result rows into one data.frame
   do.call(rbind, lapply(seq_len(nProt), function(i) {
-    z <- Z[[i]]  # Binary detection matrix (peptides x samples) for protein i
-    
-    # Drop peptides that are all 0 or all 1 across samples (cause separation)
-    keep <- rowSums(z) > 0 & rowSums(z) < nSamples
-    
-    # Return NAs if no informative peptides remain for this protein
-    if (sum(keep) == 0) {
-      return(data.frame(est = NA_real_, se = NA_real_, df = NA_real_, t = NA_real_, p = NA_real_))
-    }
-    
-    # Keep only varying peptides; drop = FALSE preserves matrix structure for n = 1
-    z_use <- z[keep, , drop = FALSE]
-    npep_use <- nrow(z_use)  # Number of remaining peptides
-    
-    # Convert matrix to long format (one row per peptide and sample)
-    df_long <- data.frame(
-      D       = as.vector(z_use),      # Binary detection indicator (0/1)
-      group   = rep(x, each = npep_use), # Group indicator repeated per peptide
-      peptide = factor(rep(seq_len(npep_use), times = nSamples)), # Peptide random-effect factor
-      sample  = factor(rep(seq_len(nSamples), each = npep_use))   # Sample random-effect factor
-    )
-    
-    # Include peptide random effect only when >= 2 varying peptides remain
-    form <- if (npep_use > 1) {
-      D ~ group + (1 | peptide) + (1 | sample)
-    } else {
-      D ~ group + (1 | sample)
-    }
-    
-    # Fit binomial GLMM and catch convergence/numerical errors
-    fit <- tryCatch(
-      suppressWarnings(glmer(form, data = df_long, family = binomial())),
-      error = function(e) NULL
-    )
-    
-    # Return NAs if model fitting failed
-    if (is.null(fit)) {
-      return(data.frame(est = NA_real_, se = NA_real_, df = NA_real_, t = NA_real_, p = NA_real_))
-    }
-    
-    # Extract group effect statistics in the same format as test_contrast_ext()
-    coefs <- summary(fit)$coefficients
-    data.frame(
-      est = coefs["group", "Estimate"],   # Log-odds estimate for group effect
-      se  = coefs["group", "Std. Error"], # Standard error of the estimate
-      df  = Inf,                          # Asymptotic z-test (no finite df in glmer)
-      t   = coefs["group", "z value"],    # Wald z-statistic
-      p   = coefs["group", "Pr(>|z|)"]   # Two-sided p-value
-    )
+    tryCatch({
+      z <- Z[[i]]  # Binary detection matrix (peptides x samples) for protein i
+      
+      # Drop peptides that are all 0 or all 1 across samples (cause separation)
+      keep <- rowSums(z) > 0 & rowSums(z) < nSamples
+      
+      # Return NAs if no informative peptides remain for this protein
+      if (sum(keep) == 0) {
+        return(data.frame(est = NA_real_, se = NA_real_, df = NA_real_, t = NA_real_, p = NA_real_))
+      }
+      
+      # Keep only varying peptides; drop = FALSE preserves matrix structure for n = 1
+      z_use <- z[keep, , drop = FALSE]
+      npep_use <- nrow(z_use)  # Number of remaining peptides
+      
+      # Convert matrix to long format (one row per peptide and sample)
+      df_long <- data.frame(
+        D       = as.vector(z_use),      # Binary detection indicator (0/1)
+        group   = rep(x, each = npep_use), # Group indicator repeated per peptide
+        peptide = factor(rep(seq_len(npep_use), times = nSamples)), # Peptide random-effect factor
+        sample  = factor(rep(seq_len(nSamples), each = npep_use))   # Sample random-effect factor
+      )
+      
+      # Include peptide random effect only when >= 2 varying peptides remain
+      form <- if (npep_use > 1) {
+        D ~ group + (1 | peptide) + (1 | sample)
+      } else {
+        D ~ group + (1 | sample)
+      }
+      
+      # Fit binomial GLMM and catch convergence/numerical errors
+      fit <- tryCatch(
+        suppressWarnings(glmer(form, data = df_long, family = binomial())),
+        error = function(e) NULL
+      )
+      
+      # Return NAs if model fitting failed
+      if (is.null(fit)) {
+        return(data.frame(est = NA_real_, se = NA_real_, df = NA_real_, t = NA_real_, p = NA_real_))
+      }
+      
+      # Extract group effect statistics in the same format as test_contrast_ext()
+      coefs <- summary(fit)$coefficients
+      data.frame(
+        est = coefs["group", "Estimate"],   # Log-odds estimate for group effect
+        se  = coefs["group", "Std. Error"], # Standard error of the estimate
+        df  = Inf,                          # Asymptotic z-test (no finite df in glmer)
+        t   = coefs["group", "z value"],    # Wald z-statistic
+        p   = coefs["group", "Pr(>|z|)"]   # Two-sided p-value
+      )
+    }, error = function(e) na_row())
   }))
 }
 ```
