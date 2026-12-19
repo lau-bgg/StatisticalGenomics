@@ -1301,7 +1301,7 @@ eval_RQ1    <- eval_all[eval_all$Method %in% RQ1_methods, ]
 diag_RQ1    <- diag_all[diag_all$Method %in% RQ1_methods, ]
 ```
 
-#### Type I error stratified by number of peptides and sparsity
+#### Type I error and p-values distribution under the null stratified by number of peptides and sparsity
 
 Binomial dataset.
 
@@ -1320,6 +1320,38 @@ knitr::kable(summary_sparsity_RQ1[summary_sparsity_RQ1$scenario == "binomial", s
 
 ```
 
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+
+plot_null_p <- function(scen, strat = NULL, methods_keep = RQ1_methods) {
+  p <- eval_all |>
+    filter(scenario == scen, isnull, !is.na(p), Method %in% methods_keep) |>
+    ggplot(aes(p)) +
+    geom_histogram(aes(y = after_stat(density)), bins = 10, boundary = 0,
+                   fill = "steelblue", colour = "white") +
+    geom_hline(yintercept = 1, colour = "red", linetype = 2) +
+    facet_grid(reformulate("Method", strat)) +
+    labs(x = "p-value (null proteins)", y = "Density", title = scen) +
+    theme_bw(base_size = 8)
+  
+  if (is.null(strat)) {
+    p + facet_wrap(~ Method, ncol = 4)   # <- aquí: antes era nrow = 2
+  } else {
+    p + facet_grid(reformulate("Method", strat),
+                   labeller = labeller(Method = label_wrap_gen(12))) +
+      theme(strip.text.x = element_text(size = 6, angle = 90, hjust = 0),
+            strip.text.y = element_text(size = 7))
+  }
+}
+
+plot_null_p("binomial")
+plot_null_p("binomial", "nbin", RQ1_methods)
+plot_null_p("binomial", "sparsity", RQ1_methods)
+```
+
 Underdispersion dataset.
 
 ```{r}
@@ -1328,6 +1360,17 @@ knitr::kable(summary_RQ1[summary_RQ1$scenario == "underdispersion", subset_cols]
 knitr::kable(summary_npep_RQ1[summary_npep_RQ1$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ1 methods)")
 
 knitr::kable(summary_sparsity_RQ1[summary_sparsity_RQ1$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ1 methods)")
+```
+
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+
+plot_null_p("underdispersion")
+plot_null_p("underdispersion", "nbin", RQ1_methods)
+plot_null_p("underdispersion", "sparsity", RQ1_methods)
 ```
 
 Overdispersion dataset.
@@ -1340,6 +1383,17 @@ knitr::kable(summary_npep_RQ1[summary_npep_RQ1$scenario == "binomial", subset_co
 knitr::kable(summary_sparsity_RQ1[summary_sparsity_RQ1$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ1 methods)")
 ```
 
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+
+plot_null_p("overdispersion")
+plot_null_p("overdispersion", "nbin", RQ1_methods)
+plot_null_p("overdispersion", "sparsity", RQ1_methods)
+```
+
 Mixed dataset.
 
 ```{r}
@@ -1348,6 +1402,17 @@ knitr::kable(summary_RQ1[summary_RQ1$scenario == "mixed", subset_cols], digits =
 knitr::kable(summary_npep_RQ1[summary_npep_RQ1$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ1 methods)")
 
 knitr::kable(summary_sparsity_RQ1[summary_sparsity_RQ1$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ1 methods)")
+```
+
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+
+plot_null_p("mixed")
+plot_null_p("mixed", "nbin", RQ1_methods)
+plot_null_p("mixed", "sparsity", RQ1_methods)
 ```
 
 Graphic summary representation of type I error at alpha = 0.05.
@@ -1416,6 +1481,17 @@ knitr::kable(summary_sparsity_RQ2[summary_sparsity_RQ2$scenario == "binomial", s
 
 ```
 
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+
+plot_null_p("binomial", NULL, RQ2_methods) 
+plot_null_p("binomial", "nbin", RQ2_methods) 
+plot_null_p("binomial", "sparsity", RQ2_methods)
+```
+
 Underdispersion dataset.
 
 ```{r}
@@ -1424,6 +1500,17 @@ knitr::kable(summary_RQ2[summary_RQ2$scenario == "underdispersion", subset_cols]
 knitr::kable(summary_npep_RQ2[summary_npep_RQ2$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ2 methods)")
 
 knitr::kable(summary_sparsity_RQ2[summary_sparsity_RQ2$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ2 methods)")
+```
+
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+
+plot_null_p("underdispersion", NULL, RQ2_methods)  
+plot_null_p("underdispersion", "nbin", RQ2_methods)  
+plot_null_p("underdispersion", "sparsity", RQ2_methods)
 ```
 
 Overdispersion dataset.
@@ -1436,6 +1523,17 @@ knitr::kable(summary_npep_RQ2[summary_npep_RQ2$scenario == "binomial", subset_co
 knitr::kable(summary_sparsity_RQ2[summary_sparsity_RQ2$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ2 methods)")
 ```
 
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+
+plot_null_p("overdispersion", NULL, RQ2_methods)  
+plot_null_p("overdispersion", "nbin", RQ2_methods)  
+plot_null_p("overdispersion", "sparsity", RQ2_methods)
+```
+
 Mixed dataset.
 
 ```{r}
@@ -1444,6 +1542,17 @@ knitr::kable(summary_RQ2[summary_RQ2$scenario == "mixed", subset_cols], digits =
 knitr::kable(summary_npep_RQ2[summary_npep_RQ2$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ2 methods)")
 
 knitr::kable(summary_sparsity_RQ2[summary_sparsity_RQ2$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ2 methods)")
+```
+
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+
+plot_null_p("mixed", NULL, RQ2_methods)  
+plot_null_p("mixed", "nbin", RQ2_methods)  
+plot_null_p("mixed", "sparsity", RQ2_methods)
 ```
 
 Graphic summary representation of type I error at alpha = 0.05.
@@ -1492,6 +1601,17 @@ knitr::kable(summary_npep_RQ3[summary_npep_RQ3$scenario == "binomial", subset_co
 knitr::kable(summary_sparsity_RQ3[summary_sparsity_RQ3$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Binomial dataset (RQ3 methods)")
 ```
 
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7 
+#| fig-height: 6  
+
+plot_null_p("binomial", NULL, RQ3_methods)   
+plot_null_p("binomial", "nbin", RQ3_methods)   
+plot_null_p("binomial", "sparsity", RQ3_methods)
+```
+
 Underdispersion dataset.
 
 ```{r}
@@ -1500,6 +1620,17 @@ knitr::kable(summary_RQ3[summary_RQ3$scenario == "underdispersion", subset_cols]
 knitr::kable(summary_npep_RQ3[summary_npep_RQ3$scenario == "underdispersion", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ3 methods)")
 
 knitr::kable(summary_sparsity_RQ3[summary_sparsity_RQ3$scenario == "underdispersion", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ3 methods)")
+```
+
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7 
+#| fig-height: 6  
+
+plot_null_p("underdispersion", NULL, RQ3_methods)   
+plot_null_p("underdispersion", "nbin", RQ3_methods)   
+plot_null_p("underdispersion", "sparsity", RQ3_methods)
 ```
 
 Overdispersion dataset.
@@ -1512,6 +1643,17 @@ knitr::kable(summary_npep_RQ3[summary_npep_RQ3$scenario == "overdispersion", sub
 knitr::kable(summary_sparsity_RQ3[summary_sparsity_RQ3$scenario == "overdispersion", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ3 methods)")
 ```
 
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7 
+#| fig-height: 6  
+
+plot_null_p("overdispersion", NULL, RQ3_methods)   
+plot_null_p("overdispersion", "nbin", RQ3_methods)  
+plot_null_p("overdispersion", "sparsity", RQ3_methods)
+```
+
 Mixed dataset.
 
 ```{r}
@@ -1520,6 +1662,17 @@ knitr::kable(summary_RQ3[summary_RQ3$scenario == "mixed", subset_cols], digits =
 knitr::kable(summary_npep_RQ3[summary_npep_RQ3$scenario == "mixed", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ3 methods)")
 
 knitr::kable(summary_sparsity_RQ3[summary_sparsity_RQ3$scenario == "mixed", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ3 methods)")
+```
+
+P-value distributions under the null hypothesis stratified by number of peptides and sparsity.
+
+```{r}
+#| fig-width: 7 
+#| fig-height: 6  
+
+plot_null_p("mixed", NULL, RQ3_methods)   
+plot_null_p("mixed", "nbin", RQ3_methods)   
+plot_null_p("mixed", "sparsity", RQ3_methods)
 ```
 
 Graphic summary representation of type I error at alpha = 0.05.
