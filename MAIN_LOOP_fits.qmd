@@ -401,72 +401,139 @@ fit_peptide_glmer <- function(Z, x) {
 Functions to evaluate the methods.
 
 ```{r}
+# Build a data frame with useful variables for the evaluation metrics
 build_eval <- function(reslist, fitslist, n, truth, effect = NULL,
-                       sparsity = NULL, beta = NULL, alpha = 0.05) {
+                       sparsity = NULL, beta = NULL, n_breaks = NULL) {
+  # Stratum of n: exact values or bins built from n_breaks
+  nbin <- if (is.null(n_breaks)) factor(n) else cut(n, breaks = n_breaks, include.lowest = TRUE)
+  
+  # One block of rows per method, stacked into one long table
   do.call(rbind, lapply(names(reslist), function(m) {
     r <- reslist[[m]]; f <- fitslist[[m]]
+    # FALSE for methods without GLM fit objects (e.g. GLMER)
+    has_fit <- !is.null(f) && !all(vapply(f, is.null, logical(1)))
+    
     data.frame(
-      Method   = m,
-      prot     = seq_along(n),
-      n        = n,          # Original n, same for all methods.
+      Method = m, prot = seq_along(n), n = n, nbin = nbin,
       nstrat   = ifelse(n == 1, "n=1", "n>1"),
       sparsity = if (is.null(sparsity)) NA else sparsity,
       effect   = if (is.null(effect)) ifelse(truth, "alt", "null") else effect,
       isnull   = !truth,
-      est = r$est, se = r$se, p = r$p,
+      est = r$est, se = r$se, p = r$p, df = r$df,
       beta = if (is.null(beta)) NA_real_ else beta,
-      fdr  = p.adjust(r$p, "BH"),     # BH global for all proteins.
-      atBound = is.infinite(r$df),
-      sep     = vapply(f, function(x) isTRUE(x$separated), logical(1)),
-      failed  = is.na(r$p),
-      disp    = vapply(f, function(x) if (is.null(x)) NA_real_ else x$dispersion, numeric(1))
+      failed  = is.na(r$p),                                        # no p-value
+      removed = if (has_fit) vapply(f, is.null, logical(1)) else NA,  # no fit (filtered)
+      atBound = if (has_fit) is.infinite(r$df) else NA,            # dispersion at bound
+      sep = if (has_fit) vapply(f, function(x) if (is.null(x)) NA else isTRUE(x$separated), logical(1)) else NA,
+      disp_dev  = if (has_fit) vapply(f, function(x) if (is.null(x)) NA_real_ else x$dispersion,   numeric(1)) else NA_real_,
+      disp_pear = if (has_fit) vapply(f, function(x) if (is.null(x)) NA_real_ else x$disp_pearson, numeric(1)) else NA_real_
     )
   }))
 }
 ```
 
 ```{r}
-summarise_eval <- function(df, by = c("Method"), alpha = 0.05) {
-  df %>% group_by(across(all_of(by))) %>% summarise(
-    Nprot    = n(),
-    Type1_05 = mean(p[isnull] < 0.05, na.rm = TRUE),
-    Type1_01 = mean(p[isnull] < 0.01, na.rm = TRUE),
-    Power_05 = if (any(!isnull)) mean(p[!isnull] < 0.05, na.rm = TRUE) else NA,
-    Bias     = mean((est - beta)[!isnull & is.finite(est) & !sep], na.rm = TRUE),
-    SD_est   = sd(est[!isnull & is.finite(est) & !sep], na.rm = TRUE),
-    FracBound = mean(atBound[!failed]),
-    FracSep   = mean(sep),
-    FracFail  = mean(failed),
-    MedDisp   = median(disp, na.rm = TRUE),
-    .groups = "drop")
+# Calculate evaluation metrics for each method
+summarise_eval <- function(df, by = "Method") {
+  fm <- function(x) if (all(is.na(x))) NA_real_ else mean(x, na.rm = TRUE)  
+  
+  df %>%
+    dplyr::mutate(
+      err = est - beta,                                                    # estimation error
+      use_est = !isnull & is.finite(est)                                   # usable estimates
+    ) %>%
+    dplyr::group_by(dplyr::across(dplyr::all_of(by))) %>%
+    dplyr::summarise(
+      Nprot = dplyr::n(), N_null = sum(isnull), N_alt = sum(!isnull),      # group sizes
+      Type1_05 = mean(p[isnull] < 0.05, na.rm = TRUE),                     # type I error
+      Type1_01 = mean(p[isnull] < 0.01, na.rm = TRUE),
+      Power_05 = if (any(!isnull)) mean(p[!isnull] < 0.05, na.rm = TRUE) else NA_real_,
+      N_est    = sum(use_est),                                             # estimation
+      FracExcl = if (any(!isnull)) mean(!use_est[!isnull]) else NA_real_,
+      Bias     = mean(err[use_est], na.rm = TRUE),
+      SD_err   = sd(err[use_est], na.rm = TRUE),
+      FracBound = fm(atBound[!failed]),                                    # diagnostics
+      FracSep   = fm(sep),
+      FracNoP     = mean(failed),                                          # all without p-value
+      FracRemoved = fm(removed),                                           # removed by filter
+      FracFail    = mean(failed & !dplyr::coalesce(removed, FALSE)),       # fit tried, failed
+      MedDisp_dev  = median(disp_dev,  na.rm = TRUE),
+      MedDisp_pear = median(disp_pear, na.rm = TRUE),
+      .groups = "drop"
+    )
 }
 ```
 
 ```{r}
-power_fdr <- function(res_list, is_null, effect, strata = NULL, alpha = 0.05) {
-  # strata: optional vector (e.g. n == 1 vs n > 1); NULL = no stratification
-  if (is.null(strata)) strata <- rep("all", length(is_null))
-  eff_types <- setdiff(unique(effect[!is_null]), NA)   # e.g. "moderate", "onoff"
+# Calculate AUC for a p-values ranking evaluation of the methods
+auc_eval <- function(df, by = "Method") {
+  # Why: AUC measures how well p-values rank true effects ahead of null proteins.
+  # It does not depend on any threshold or on the scale of the estimates, so it
+  # can compare methods that estimate different quantities.
+  # AUC = probability that a random true-effect protein has a smaller p-value
+  # than a random null one (1 = perfect ranking, 0.5 = random).
   
-  do.call(rbind, lapply(names(res_list), function(m) {   # loop over methods
+  df %>%
+    dplyr::filter(!is.na(p)) %>%                                  # keep proteins with a p-value
+    dplyr::group_by(dplyr::across(dplyr::all_of(by))) %>%         # one AUC per group
+    dplyr::summarise(
+      N_null = sum(isnull), N_alt = sum(!isnull),                 # group sizes
+      AUC = if (N_null > 0 && N_alt > 0) {                        # needs both classes
+        r <- rank(p)                                              # rank p-values (smallest = 1)
+        # Mann-Whitney U of the nulls = rank sum - minimum possible rank sum;
+        # dividing by the number of (null, true) pairs gives the AUC
+        (sum(r[isnull]) - N_null * (N_null + 1) / 2) / (N_null * N_alt)
+      } else NA_real_,
+      .groups = "drop")
+}
+```
+
+```{r}
+# Compute power and achieved FDR
+power_fdr <- function(res_list, is_null, effect, strata = NULL, alpha = 0.05) {
+  
+  eff_types <- setdiff(unique(effect[!is_null]), NA)      # effect types to report power for
+  if (is.null(strata)) strata <- rep("all", length(is_null))
+  levs <- unique(c("all", as.character(strata)))          # always report an overall row
+  
+  do.call(rbind, lapply(names(res_list), function(m) {    # loop over methods
     p <- res_list[[m]]$p
-    do.call(rbind, lapply(eff_types, function(e) {       # loop over effect types
-      do.call(rbind, lapply(unique(strata), function(s) { # loop over strata
-        # keep nulls + one effect type, inside one stratum
-        keep <- (is_null | effect == e) & strata == s
-        pk <- p[keep]; nk <- is_null[keep]
-        fdr <- p.adjust(pk, method = "BH")  # BH recomputed on this subset
-        sig <- which(fdr < alpha)           # discoveries at nominal FDR
+    
+    # BH computed ONCE on all proteins (nulls + all effect types, strata pooled)
+    # NA p-values stay NA and are not counted as tests by p.adjust
+    fdr <- p.adjust(p, method = "BH")
+    
+    do.call(rbind, lapply(levs, function(s) {             # loop over strata
+      
+      # Select proteins in this stratum ("all" = everything)
+      in_s <- s == "all" | (!is.na(strata) & strata == s)
+      f  <- fdr[in_s]                                     # adjusted p-values in stratum
+      nk <- is_null[in_s]                                 # truth in stratum
+      ef <- effect[in_s]                                  # effect type in stratum
+      
+      # Discoveries at nominal FDR (NA adjusted p-values are never discoveries)
+      sig <- which(!is.na(f) & f < alpha)
+      
+      # Achieved FDP: fraction of discoveries that are null (0 if no discoveries)
+      fdp <- if (length(sig)) mean(nk[sig]) else 0
+      
+      do.call(rbind, lapply(eff_types, function(e) {      # loop over effect types
+        
+        # True effects of this type in this stratum
+        alt <- !nk & !is.na(ef) & ef == e
+        
         data.frame(
           Method      = m,
           effect      = e,
           stratum     = s,
-          N_null      = sum(nk),          # nulls in the subset
-          N_alt       = sum(!nk),         # true effects in the subset
-          Power_FDR   = mean(fdr[!nk] < alpha, na.rm = TRUE), # true effects detected
-          N_sig       = length(sig),     # number of discoveries
-          FDP         = if (length(sig)) mean(nk[sig]) else 0, # false discoveries among them
-          Nominal_FDR = alpha   # target to compare FDP with
+          N_null      = sum(nk),                          # null proteins in stratum
+          N_alt       = sum(alt),                         # true effects of this type
+          N_alt_noP   = sum(is.na(f[alt])),               # true effects with no p-value
+          # Power: detected / ALL true effects of this type (NA p-value = not detected)
+          Power_FDR   = mean(!is.na(f[alt]) & f[alt] < alpha),
+          N_sig       = length(sig),                      # discoveries (same for every effect row)
+          FDP         = fdp,                              # achieved FDP (same for every effect row)
+          Nominal_FDR = alpha                             # target to compare FDP against
         )
       }))
     }))
@@ -478,6 +545,7 @@ power_fdr <- function(res_list, is_null, effect, strata = NULL, alpha = 0.05) {
 check_invariance <- function(y, n, groups, lv = levels(factor(groups)),
                              disp = "pearson", bound = TRUE, exclude_sep = TRUE,
                              priorCount = 0.1, tol = 1e-6) {
+  stopifnot(length(lv) == 2)                           # contrast needs exactly two groups
   # y: proteins x samples counts; n: peptides per protein; groups: sample labels
   # Contrast of interest is always lv[2] - lv[1] on the logit scale
   groups <- factor(groups, levels = lv)
@@ -497,19 +565,22 @@ check_invariance <- function(y, n, groups, lv = levels(factor(groups)),
     test_contrast_ext(fits, L, disp = disp, bound = bound, exclude_sep = exclude_sep)
   })
   
-  ref <- res$treat_ref1    # compare everything to coding 1
+  ref <- res$treat_ref1                                # compare everything to coding 1
+  safe_max <- function(x) if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+  
   out <- do.call(rbind, lapply(names(res)[-1], function(k) {
     r <- res[[k]]
     data.frame(
-      coding      = k,
-      max_diff_est = max(abs(r$est - ref$est), na.rm = TRUE),   # estimate
-      max_diff_se  = max(abs(r$se  - ref$se),  na.rm = TRUE),   # standard error
-      max_diff_p   = max(abs(r$p   - ref$p),   na.rm = TRUE),   # p-value
-      n_diff_prot  = sum(abs(r$p - ref$p) > tol, na.rm = TRUE), # proteins above tolerance
+      coding       = k,
+      max_diff_est = safe_max(abs(r$est - ref$est)),
+      max_diff_se  = safe_max(abs(r$se  - ref$se)),
+      max_diff_p   = safe_max(abs(r$p   - ref$p)),
+      n_diff_prot  = sum(abs(r$p - ref$p) > tol, na.rm = TRUE),
+      n_na_mismatch = sum(is.na(r$p) != is.na(ref$p)),   # NA in one coding but not the other
       n_prot       = sum(!is.na(ref$p))
     )
   }))
-  list(summary = out, results = res)    # keep per-protein results too
+  list(summary = out, results = res)
 }
 ```
 
@@ -896,6 +967,17 @@ for (scenario_name in names(simulated_list)) {
                         strata = ifelse(ds$parameters$n_pep == 1, "n=1", "n>1"))
   power_df$scenario <- scenario_name
   
+  # AUC of the p-value ranking (global and by n = 1 vs n > 1)
+  auc_df <- auc_eval(eval_df, by = "Method")
+  auc_df$scenario <- scenario_name
+  auc_df$nstrat   <- "all"
+  
+  auc_strat_df <- auc_eval(eval_df, by = c("Method", "nstrat"))
+  auc_strat_df$scenario <- scenario_name
+  
+  auc_df <- rbind(auc_df, auc_strat_df[, names(auc_df)])   # same columns, one table
+  
+  
   # Dispersion diagnostics (independent of the methods)
   groups  <- factor(ds$data$x)
   diag_df <- protein_diagnostics(ds$data$y, ds$data$n, ds$data$Z,
@@ -916,6 +998,7 @@ for (scenario_name in names(simulated_list)) {
     fits        = fits_list,     # per-protein fits per method
     eval        = eval_df,
     power       = power_df,
+    auc         = auc_df,
     diagnostics = diag_df,
     times       = times_df
   )
@@ -924,56 +1007,34 @@ for (scenario_name in names(simulated_list)) {
 saveRDS(results, "results_by_scenario.rds")
 ```
 
-## 
-
-### Quick comprobation with small dataset REMOVE AFTER TEST
+Reads all the data and creates separated dir with the tables:
 
 ```{r}
-set.seed(2004)
-n_small <- 100
+stack <- function(part) do.call(rbind, c(lapply(results, `[[`, part), make.row.names = FALSE))
 
-effect_s <- sample(c("null", "moderate", "on_off"), n_small, replace = TRUE,
-                   prob = c(0.7, 0.15, 0.15))
-beta_s   <- unname(c(null = 0, moderate = 1.5, on_off = 7)[effect_s]) *
-  sample(c(-1, 1), n_small, replace = TRUE)
+eval_all  <- stack("eval")
+power_all <- stack("power")
+auc_all   <- stack("auc")          
+diag_all  <- stack("diagnostics")
+times_all <- stack("times")
 
-small_params <- list(
-  numProts = n_small, numPerGroup = 5, random_seed = 2004,
-  n_pep = rep(c(1, 2, 5, 10, 30), length.out = n_small),
-  alpha = runif(n_small, -2.5, 2.5),
-  beta = beta_s, effect = effect_s,
-  sdPep = 1, sdSample = 0.5,
-  description = "quick test", scenario = "test"
-)
-
-small_ds <- list(
-  parameters = small_params,
-  data = with(small_params,
-              simulate_dataset_eff(nProt = numProts, nPerGroup = numPerGroup,
-                                   npep = n_pep, alpha = alpha, beta = beta,
-                                   sdPep = sdPep, sdSample = sdSample))
-)
-simulated_small <- list(test = small_ds)
-```
-
-```{r}
-for (m in names(methods)) {
-  out <- tryCatch(run_method(methods[[m]], small_ds),
-                  error = function(e) { message("FAILED ", m, ": ", conditionMessage(e)); NULL })
-  if (!is.null(out)) {
-    cat(m, "| time:", round(out$time, 2), "| NA p-values:", sum(is.na(out$res$p)),
-        "| cols:", paste(names(out$res), collapse = ","), "\n")
-  }
+# Keep method and scenario order in tables and plots
+for (nm in c("eval_all", "power_all", "auc_all", "times_all")) {
+  df <- get(nm)
+  df$Method   <- factor(df$Method, levels = names(methods))
+  df$scenario <- factor(df$scenario, levels = names(simulated_list))
+  assign(nm, df)
 }
-```
+diag_all$scenario <- factor(diag_all$scenario, levels = names(simulated_list))
 
-```{r}
-# Type I error and power per method (quick sanity check)
-res_check <- lapply(names(methods), function(m) {
-  out <- run_method(methods[[m]], small_ds)
-  data.frame(Method = m,
-             type1 = mean(out$res$p[!small_ds$data$truth] < 0.05, na.rm = TRUE),
-             power = mean(out$res$p[ small_ds$data$truth] < 0.05, na.rm = TRUE))
-})
-do.call(rbind, res_check)
+# Summaries
+summary_all <- summarise_eval(eval_all, c("scenario", "Method"))
+summary_n   <- summarise_eval(eval_all, c("scenario", "Method", "nstrat"))
+
+# Save: light tables (without fits, which are heavy)
+dir.create("tables", showWarnings = FALSE)
+for (nm in c("summary_all", "summary_n", "power_all", "auc_all", "times_all")) {
+  saveRDS(get(nm), file.path("tables", paste0(nm, ".rds")))
+  write.csv(get(nm), file.path("tables", paste0(nm, ".csv")), row.names = FALSE)
+}
 ```
