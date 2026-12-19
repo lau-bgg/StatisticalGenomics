@@ -892,7 +892,7 @@ methods <- list(
                                                  bound = FALSE,separated = TRUE,
                                                  n_eff = TRUE),
   
-  baseline_pearson_nb_sep_CDR_0.1     = baseline(priorCount = 0.1,disp = "pearson",
+  baseline_pearson_nb_sep_CDR_0.1    = baseline(priorCount = 0.1,disp = "pearson",
                                              bound = FALSE, separated = TRUE, 
                                              CDR = TRUE),
   baseline_pearson_nb_sep_CDR_0.01     = baseline(priorCount = 0.01,disp = "pearson",
@@ -1253,7 +1253,7 @@ summary_sparsity <- summarise_eval(eval_all, c("scenario", "Method", "sparsity")
 
 # Save: light tables (without fits, which are heavy)
 dir.create("tables", showWarnings = FALSE)
-for (nm in c("summary_all", "summary_n", "power_all", "auc_all", "times_all")) {
+for (nm in c("summary_all", "summary_n", "summary_npep", "summary_sparsity", "power_all", "auc_all", "times_all")) {
   saveRDS(get(nm), file.path("tables", paste0(nm, ".rds")))
   write.csv(get(nm), file.path("tables", paste0(nm, ".csv")), row.names = FALSE)
 }
@@ -1270,6 +1270,8 @@ saveRDS(diag_all, "tables/diag_all.rds")
 simulated_list = readRDS("all_datasets_list.rds")
 summary_all <- readRDS("tables/summary_all.rds")
 summary_n   <- readRDS("tables/summary_n.rds")
+summary_npep <- readRDS("tables/summary_npep.rds")
+summary_sparsity <- readRDS("tables/summary_sparsity.rds")
 power_all   <- readRDS("tables/power_all.rds")
 auc_all     <- readRDS("tables/auc_all.rds")
 times_all   <- readRDS("tables/times_all.rds")
@@ -1278,11 +1280,20 @@ diag_all    <- readRDS("tables/diag_all.rds")
 ```
 
 ```{r}
+# Adding sparsity (optional it previously added to the evaluation function)
+eval_all$sparsity <- simulated_list[[1]]$parameters$sparsity[eval_all$prot]
+
+summary_sparsity <- summarise_eval(eval_all, c("scenario", "Method", "sparsity"))
+```
+
+```{r}
 # Filter by methods related to separation problem (RQ1)
 RQ1_methods = c("reference", "baseline_p0.01", "baseline_p0.5", "bayesglm_scaled", "bayesglm_unscaled", "baseline_lrt", "firth_mpl_wald", "firth_as_mean_wald", "firth_logistf_wald", "firth_mpl_lrt", "firth_as_mean_lrt", "firth_logistf_lrt")
 
 summary_RQ1 <- summary_all[summary_all$Method %in% RQ1_methods, ]
 summary_n_RQ1   <- summary_n[summary_n$Method %in% RQ1_methods, ]
+summary_npep_RQ1   <- summary_npep[summary_npep$Method %in% RQ1_methods, ]
+summary_sparsity_RQ1   <- summary_sparsity[summary_sparsity$Method %in% RQ1_methods, ]
 power_RQ1   <- power_all[power_all$Method %in% RQ1_methods, ]
 auc_RQ1     <- auc_all[auc_all$Method %in% RQ1_methods, ]
 times_RQ1   <- times_all[times_all$Method %in% RQ1_methods, ]
@@ -1292,9 +1303,54 @@ diag_RQ1    <- diag_all[diag_all$Method %in% RQ1_methods, ]
 
 #### Type I error stratified by number of peptides and sparsity
 
+Binomial dataset.
+
 ```{r}
+# Show the values for each method
+
+subset_cols <- c("Method", "Type1_05", "Type1_01", "FracBound", "FracSep", "FracFail", "FracRemoved", "FracNoP", "Bias", "SD_err")
+subset_cols_npep <- c("Method", "nbin", "Type1_05", "Type1_01", "FracBound", "FracSep", "FracFail", "FracRemoved", "FracNoP", "Bias", "SD_err")
+subset_cols_sparsity <- c("Method", "sparsity", "Type1_05", "Type1_01", "FracBound", "FracSep", "FracFail", "FracRemoved", "FracNoP", "Bias", "SD_err")
+
+knitr::kable(summary_RQ1[summary_RQ1$scenario == "binomial", subset_cols], digits = 3, row.names = FALSE, caption = "Binomial dataset (RQ1 methods)")
+
+knitr::kable(summary_npep_RQ1[summary_npep_RQ1$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Binomial dataset (RQ1 methods)")
+
+knitr::kable(summary_sparsity_RQ1[summary_sparsity_RQ1$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Binomial dataset (RQ1 methods)")
 
 ```
+
+Underdispersion dataset.
+
+```{r}
+knitr::kable(summary_RQ1[summary_RQ1$scenario == "underdispersion", subset_cols], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ1 methods)")
+
+knitr::kable(summary_npep_RQ1[summary_npep_RQ1$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ1 methods)")
+
+knitr::kable(summary_sparsity_RQ1[summary_sparsity_RQ1$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ1 methods)")
+```
+
+Overdispersion dataset.
+
+```{r}
+knitr::kable(summary_RQ1[summary_RQ1$scenario == "overdispersion", subset_cols], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ1 methods)")
+
+knitr::kable(summary_npep_RQ1[summary_npep_RQ1$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ1 methods)")
+
+knitr::kable(summary_sparsity_RQ1[summary_sparsity_RQ1$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ1 methods)")
+```
+
+Mixed dataset.
+
+```{r}
+knitr::kable(summary_RQ1[summary_RQ1$scenario == "mixed", subset_cols], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ1 methods)")
+
+knitr::kable(summary_npep_RQ1[summary_npep_RQ1$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ1 methods)")
+
+knitr::kable(summary_sparsity_RQ1[summary_sparsity_RQ1$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ1 methods)")
+```
+
+Graphic summary representation of type I error at alpha = 0.05.
 
 ```{r}
 #Common function for bar_plots
@@ -1309,21 +1365,176 @@ bar_plot <- function(df, y, ylab, hline = NULL, fill = NULL) {
   if (!is.null(hline)) p <- p + geom_hline(yintercept = hline, colour = "red", linetype = 2)
   p
 }
+
 ```
 
 ```{r}
-bar_plot(summary_all, "Type1_05", "Type I error at 0.05", hline = 0.05)
+bar_plot(summary_RQ1, "Type1_05", "Type I error at 0.05", hline = 0.05)
 
 ```
 
 ```{r}
 # Split by n = 1 vs n > 1 (fill by stratum, dodge)
-ggplot(summary_n, aes(Method, Type1_05, fill = nstrat)) +
+ggplot(summary_n_RQ1, aes(Method, Type1_05, fill = nstrat)) +
   geom_col(position = "dodge") + coord_flip() +
   facet_wrap(~ scenario, nrow = 1) +
   geom_hline(yintercept = 0.05, colour = "red", linetype = 2) +
   labs(x = NULL, y = "Type I error at 0.05", fill = NULL) + theme_bw()
 
+```
+
+### Evaluation of RQ2 methods
+
+```{r}
+# Filter by methods related to dispersion problem (RQ2)
+#RQ2_methods = c("reference", "pearson_bnd", "pearson_unb", "pearson_exc_sep", "pearson_neff_0.1", "pearson_neff_0.01", "pearson_neff_0.5", "pearson_CDR_0.1", "pearson_CDR_0.01", "pearson_CDR_0.5", "pearson_neff_CDR_0.1", "pearson_neff_CDR_0.01", "pearson_neff_CDR_0.5", "bernoulli")
+RQ2_methods = c("reference", "baseline_pearson_b", "baseline_pearson_nb", "baseline_pearson_nb_sep", "baseline_pearson_nb_sep_neff_0.1", "baseline_pearson_nb_sep_neff_0.01", "baseline_pearson_nb_sep_neff_0.5", "baseline_pearson_nb_sep_CDR_0.1", "baseline_pearson_nb_sep_CDR_0.01", "baseline_pearson_nb_sep_CDR_0.5", "baseline_pearson_nb_sep_neff_CDR_0.1", "baseline_pearson_nb_sep_neff_CDR_0.01", "baseline_pearson_nb_sep_neff_CDR_0.5", "bernoulli")
+
+summary_RQ2 <- summary_all[summary_all$Method %in% RQ2_methods, ]
+summary_n_RQ2   <- summary_n[summary_n$Method %in% RQ2_methods, ]
+summary_npep_RQ2   <- summary_npep[summary_npep$Method %in% RQ2_methods, ]
+summary_sparsity_RQ2   <- summary_sparsity[summary_sparsity$Method %in% RQ2_methods, ]
+power_RQ2   <- power_all[power_all$Method %in% RQ2_methods, ]
+auc_RQ2     <- auc_all[auc_all$Method %in% RQ2_methods, ]
+times_RQ2   <- times_all[times_all$Method %in% RQ2_methods, ]
+eval_RQ2    <- eval_all[eval_all$Method %in% RQ2_methods, ]
+diag_RQ2    <- diag_all[diag_all$Method %in% RQ2_methods, ]
+```
+
+#### Type I error stratified by number of peptides and sparsity
+
+Binomial dataset.
+
+```{r}
+# Show the values for each method
+
+knitr::kable(summary_RQ2[summary_RQ2$scenario == "binomial", subset_cols], digits = 3, row.names = FALSE, caption = "Binomial dataset (RQ2 methods)")
+
+knitr::kable(summary_npep_RQ2[summary_npep_RQ2$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Binomial dataset (RQ2 methods)")
+
+knitr::kable(summary_sparsity_RQ2[summary_sparsity_RQ2$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Binomial dataset (RQ2 methods)")
+
+```
+
+Underdispersion dataset.
+
+```{r}
+knitr::kable(summary_RQ2[summary_RQ2$scenario == "underdispersion", subset_cols], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ2 methods)")
+
+knitr::kable(summary_npep_RQ2[summary_npep_RQ2$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ2 methods)")
+
+knitr::kable(summary_sparsity_RQ2[summary_sparsity_RQ2$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ2 methods)")
+```
+
+Overdispersion dataset.
+
+```{r}
+knitr::kable(summary_RQ2[summary_RQ2$scenario == "overdispersion", subset_cols], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ2 methods)")
+
+knitr::kable(summary_npep_RQ2[summary_npep_RQ2$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ2 methods)")
+
+knitr::kable(summary_sparsity_RQ2[summary_sparsity_RQ2$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ2 methods)")
+```
+
+Mixed dataset.
+
+```{r}
+knitr::kable(summary_RQ2[summary_RQ2$scenario == "mixed", subset_cols], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ2 methods)")
+
+knitr::kable(summary_npep_RQ2[summary_npep_RQ2$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ2 methods)")
+
+knitr::kable(summary_sparsity_RQ2[summary_sparsity_RQ2$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ2 methods)")
+```
+
+Graphic summary representation of type I error at alpha = 0.05.
+
+```{r}
+bar_plot(summary_RQ2, "Type1_05", "Type I error at 0.05", hline = 0.05)
+```
+
+```{r}
+# Split by n = 1 vs n > 1 (fill by stratum, dodge)
+ggplot(summary_n_RQ2, aes(Method, Type1_05, fill = nstrat)) +
+  geom_col(position = "dodge") + coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  geom_hline(yintercept = 0.05, colour = "red", linetype = 2) +
+  labs(x = NULL, y = "Type I error at 0.05", fill = NULL) + theme_bw()
+```
+
+### Evaluation of RQ3 methods
+
+```{r}
+# Filter by alternative methods (RQ3)
+RQ3_methods = c("reference", "edger_msqrob_0.1", "edger_msqrob_0.01", "edger_msqrob_0.5", "edger_edgeR_0.1", "edger_edgeR_0.01", "edger_edgeR_0.5", "edger_none_0.1", "edger_none_0.01", "edger_none_0.5")
+
+summary_RQ3 <- summary_all[summary_all$Method %in% RQ3_methods, ]
+summary_n_RQ3   <- summary_n[summary_n$Method %in% RQ3_methods, ]
+summary_npep_RQ3   <- summary_npep[summary_npep$Method %in% RQ3_methods, ]
+summary_sparsity_RQ3   <- summary_sparsity[summary_sparsity$Method %in% RQ3_methods, ]
+power_RQ3   <- power_all[power_all$Method %in% RQ3_methods, ]
+auc_RQ3     <- auc_all[auc_all$Method %in% RQ3_methods, ]
+times_RQ3   <- times_all[times_all$Method %in% RQ3_methods, ]
+eval_RQ3    <- eval_all[eval_all$Method %in% RQ3_methods, ]
+diag_RQ3    <- diag_all[diag_all$Method %in% RQ3_methods, ]
+```
+
+#### Type I error stratified by number of peptides and sparsity
+
+Binomial dataset.
+
+```{r}
+# Show the values for each method
+
+knitr::kable(summary_RQ3[summary_RQ3$scenario == "binomial", subset_cols], digits = 3, row.names = FALSE, caption = "Binomial dataset (RQ3 methods)")
+
+knitr::kable(summary_npep_RQ3[summary_npep_RQ3$scenario == "binomial", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Binomial dataset (RQ3 methods)")
+
+knitr::kable(summary_sparsity_RQ3[summary_sparsity_RQ3$scenario == "binomial", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Binomial dataset (RQ3 methods)")
+```
+
+Underdispersion dataset.
+
+```{r}
+knitr::kable(summary_RQ3[summary_RQ3$scenario == "underdispersion", subset_cols], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ3 methods)")
+
+knitr::kable(summary_npep_RQ3[summary_npep_RQ3$scenario == "underdispersion", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ3 methods)")
+
+knitr::kable(summary_sparsity_RQ3[summary_sparsity_RQ3$scenario == "underdispersion", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Underdispersed dataset (RQ3 methods)")
+```
+
+Overdispersion dataset.
+
+```{r}
+knitr::kable(summary_RQ3[summary_RQ3$scenario == "overdispersion", subset_cols], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ3 methods)")
+
+knitr::kable(summary_npep_RQ3[summary_npep_RQ3$scenario == "overdispersion", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ3 methods)")
+
+knitr::kable(summary_sparsity_RQ3[summary_sparsity_RQ3$scenario == "overdispersion", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Overdispersed dataset (RQ3 methods)")
+```
+
+Mixed dataset.
+
+```{r}
+knitr::kable(summary_RQ3[summary_RQ3$scenario == "mixed", subset_cols], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ3 methods)")
+
+knitr::kable(summary_npep_RQ3[summary_npep_RQ3$scenario == "mixed", subset_cols_npep], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ3 methods)")
+
+knitr::kable(summary_sparsity_RQ3[summary_sparsity_RQ3$scenario == "mixed", subset_cols_sparsity], digits = 3, row.names = FALSE, caption = "Mixed dataset (RQ3 methods)")
+```
+
+Graphic summary representation of type I error at alpha = 0.05.
+
+```{r}
+bar_plot(summary_RQ3, "Type1_05", "Type I error at 0.05", hline = 0.05)
+```
+
+```{r}
+# Split by n = 1 vs n > 1 (fill by stratum, dodge)
+ggplot(summary_n_RQ3, aes(Method, Type1_05, fill = nstrat)) +
+  geom_col(position = "dodge") + coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  geom_hline(yintercept = 0.05, colour = "red", linetype = 2) +
+  labs(x = NULL, y = "Type I error at 0.05", fill = NULL) + theme_bw()
 ```
 
 ```{r}
