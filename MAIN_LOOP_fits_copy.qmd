@@ -1497,6 +1497,16 @@ bar_plot(filter(auc_RQ1, nstrat == "all"), "AUC", "AUC") +
   coord_flip(ylim = c(0.5, 1))
 ```
 
+#### Computation time 
+
+```{r}
+times_RQ1 %>%   
+  group_by(Method) %>%   
+  summarise(mean_time = mean(elapsed)) %>%   
+  arrange(mean_time) %>%   
+  knitr::kable(digits = 3, caption = "Mean fitting time (s)")
+```
+
 ### Evaluation of RQ2 methods
 
 ```{r}
@@ -1693,6 +1703,16 @@ bar_plot(filter(auc_RQ2, nstrat == "all"), "AUC", "AUC") +
   coord_flip(ylim = c(0.5, 1))
 ```
 
+#### Computation time 
+
+```{r}
+times_RQ2 %>%   
+  group_by(Method) %>%   
+  summarise(mean_time = mean(elapsed)) %>%   
+  arrange(mean_time) %>%   
+  knitr::kable(digits = 3, caption = "Mean fitting time (s)")
+```
+
 ### Evaluation of RQ3 methods
 
 ```{r}
@@ -1855,41 +1875,14 @@ bar_plot(filter(auc_RQ3, nstrat == "all"), "AUC", "AUC") +
   coord_flip(ylim = c(0.5, 1))
 ```
 
-```{r}
-# Power at nominal FDR, by effect type (stratum "all")
-ggplot(filter(power_all, stratum == "all"),
-       aes(Method, Power_FDR, fill = effect)) +
-  geom_col(position = "dodge") + coord_flip() +
-  facet_wrap(~ scenario, nrow = 1) +
-  labs(x = NULL, y = "Power at 5% FDR", fill = "Effect") + theme_bw()
-
-# AUC (threshold-free, comparable between Wald and LRT)
-bar_plot(filter(auc_all, nstrat == "all"), "AUC", "AUC") +
-  coord_flip(ylim = c(0.5, 1))
-```
+#### Computation time 
 
 ```{r}
-fdp_df <- power_all %>%
-  filter(stratum == "all") %>%
-  distinct(scenario, Method, FDP, N_sig)
-
-bar_plot(fdp_df, "FDP", "Achieved FDP (nominal = 0.05)", hline = 0.05)
-```
-
-```{r}
-est_df <- eval_all %>%
-  filter(effect == "moderate", is.finite(est)) %>%
-  mutate(err_signed = sign(beta) * (est - beta)) %>%
-  group_by(scenario, Method) %>%
-  summarise(Bias = mean(err_signed, na.rm = TRUE),
-            SD_err = sd(err_signed, na.rm = TRUE), .groups = "drop")
-
-# Bias with ± 1 SD (points + error bars are clearer than bars here)
-ggplot(est_df, aes(Method, Bias)) +
-  geom_pointrange(aes(ymin = Bias - SD_err, ymax = Bias + SD_err)) +
-  geom_hline(yintercept = 0, colour = "red", linetype = 2) +
-  coord_flip() + facet_wrap(~ scenario, nrow = 1) +
-  labs(x = NULL, y = "Signed bias (moderate effects)") + theme_bw()
+times_RQ3 %>%
+  group_by(Method) %>%
+  summarise(mean_time = mean(elapsed)) %>%
+  arrange(mean_time) %>%
+  knitr::kable(digits = 3, caption = "Mean fitting time (s)")
 ```
 
 ```{r}
