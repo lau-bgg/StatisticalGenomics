@@ -1448,6 +1448,30 @@ ggplot(summary_n_RQ1, aes(Method, Type1_05, fill = nstrat)) +
 
 ```
 
+#### Power and FDP 
+
+Both calculated at alpha=0.05 and separately for moderated and on/off effects.
+
+```{r}
+# Power at nominal FDR, by effect type (stratum "all") 
+ggplot(filter(power_RQ1, stratum == "all"),        
+       aes(Method, Power_FDR, fill = effect)) +   
+  geom_col(position = "dodge") + 
+  coord_flip() +   
+  facet_wrap(~ scenario, nrow = 1) +   
+  labs(x = NULL, y = "Power at 5% FDR", fill = "Effect") + 
+  theme_bw()  
+
+# FDP (common for moderate and on/off effects) 
+ggplot(filter(power_RQ1, stratum == "all"),        
+       aes(Method, FDP, fill = effect)) +   
+  geom_col(position = "dodge") + 
+  coord_flip() +   
+  facet_wrap(~ scenario, nrow = 1) +   
+  labs(x = NULL, y = "FDP at 5% FDR", fill = "Effect") + 
+  theme_bw()
+```
+
 ### Evaluation of RQ2 methods
 
 ```{r}
@@ -1570,6 +1594,30 @@ ggplot(summary_n_RQ2, aes(Method, Type1_05, fill = nstrat)) +
   labs(x = NULL, y = "Type I error at 0.05", fill = NULL) + theme_bw()
 ```
 
+#### Power and FDP 
+
+Both calculated at alpha=0.05 and separately for moderated and on/off effects.
+
+```{r}
+# Power at nominal FDR, by effect type (stratum "all") 
+ggplot(filter(power_RQ2, stratum == "all"), 
+       aes(Method, Power_FDR, fill = effect)) +   
+  geom_col(position = "dodge") + 
+  coord_flip() +   
+  facet_wrap(~ scenario, nrow = 1) +   
+  labs(x = NULL, y = "Power at 5% FDR", fill = "Effect") + 
+  theme_bw()  
+
+# FDP (common for moderate and on/off effects) 
+ggplot(filter(power_RQ2, stratum == "all"),        
+       aes(Method, FDP, fill = effect)) +   
+  geom_col(position = "dodge") + 
+  coord_flip() +   
+  facet_wrap(~ scenario, nrow = 1) +   
+  labs(x = NULL, y = "FDP at 5% FDR", fill = "Effect") + 
+  theme_bw()
+```
+
 ### Evaluation of RQ3 methods
 
 ```{r}
@@ -1688,6 +1736,26 @@ ggplot(summary_n_RQ3, aes(Method, Type1_05, fill = nstrat)) +
   facet_wrap(~ scenario, nrow = 1) +
   geom_hline(yintercept = 0.05, colour = "red", linetype = 2) +
   labs(x = NULL, y = "Type I error at 0.05", fill = NULL) + theme_bw()
+```
+
+#### Power and FDP 
+
+Both calculated at alpha=0.05 and separately for moderated and on/off effects.
+
+```{r}
+# Power at nominal FDR, by effect type (stratum "all")
+ggplot(filter(power_RQ3, stratum == "all"),
+       aes(Method, Power_FDR, fill = effect)) +
+  geom_col(position = "dodge") + coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = NULL, y = "Power at 5% FDR", fill = "Effect") + theme_bw()
+
+# FDP (common for moderate and on/off effects)
+ggplot(filter(power_RQ3, stratum == "all"),
+       aes(Method, FDP, fill = effect)) +
+  geom_col(position = "dodge") + coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = NULL, y = "FDP at 5% FDR", fill = "Effect") + theme_bw()
 ```
 
 ```{r}
