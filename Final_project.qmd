@@ -10,7 +10,7 @@ editor: visual
 In a proteomics context, this projects evaluates how to model the "count component" of the hurdle model in `msqrob2`. This model is the number of peptides detected per protein in each sample. Currently this method fits a logistic binomial bwith a pseudo-count parameter (`priorCount = 0.1` ), estimates a dispersion per protein and moderates it using empirical Bayes (bounding the moderated dispersion from below to 1). Finally, it uses a Wald test for the contrast. However this approach has two main drawbacks:
 
 1.  **Separation**. When a protein is detected in all the samples of a group but in any of the other group has an infinite maximum likelihood estimate. This is handled with the `priorCount` yet the results are to dependent on its value
-2.  **Dispersion**. The peptide data can have a dispersion below than the expected by the binomial because the peptides can differ in detectability, but it can also have a dispersion greater than the expected. Bounding the dispersion to 1 can make the tests too conservative and not bounding it to 1, too liberal.
+2.  **Dispersion**. The peptide data can have a dispersion below than the expected by the binomial because the peptides can differ in detectability, but it can also have a dispersion greater than the expected due to variations between samples. Bounding the dispersion to 1 can make the tests too conservative and not bounding it to 1, too liberal.
 
 Consequently, this project is organised in three research questions:
 
@@ -1139,9 +1139,31 @@ This test involving extreme separation confirmed that the functions (`fit_logist
 
 ## Research question 2
 
+Underdispersion can be caused by the different detectability of peptides in a certain protein. Peptides that are almost always or never detected, for instance, have a lower variance than the one expected by the binomial model (dispersion \< 1). On the other side, overdispersion can also happen when samples have more variability than expected (loading, sample processing).
+
+These phenomena have an impact in the overall results of the analysis and need to be corrected for. For example, in an underdispersion scenario (or in extreme cases with separated proteins, whose dispersion is close to zero), when applying the statistical moderated test, variances weighted by their dispersion are squeeze into a common variance. Those invariant peptides lead to lower dispersions, which lead to a lower squeeze common variance, which, in the end, leads to a greater statistic and more significant values (false positives). However, using a bound of 1 in the dispersion to prevent this from happen can cause a decrease in sensitivity and power. That is why here we are going to study other alternatives that could correct for separation, invariant peptides and sample differences.
+
+All methods will be based on a basic GLM approach through a binomial fit, and each new method will change one parameter with respect to the previous one:
+
+- Baseline fit model (with bound at 1)
+
+- Baseline fit model with bound at 1 using Pearson dispersion instead of the deviance-based dispersion.
+
+- Baseline fit model using Pearson dispersion without bound at 1.
+
+- Baseline fit model without bound at 1, using Pearson dispersion and excluding separated proteins from the squeezed variance calculation.
+
+- Baseline fit model without bound at 1, using Pearson dispersion, excluding separated proteins from the squeezed variance calculation and excluding invariant peptides from the analysis.
+
+- Baseline fit model without bound at 1, using Pearson dispersion, excluding separated proteins from the squeezed variance calculation and adjusting the model by condition and sample detection rate.
+
+- Baseline fit model without bound at 1, using Pearson dispersion, excluding separated proteins from the squeezed variance calculation, adjusting the model by condition and sample detection rate and also excluding invariant peptides from the analysis.
+
+- GLM using Bernoulli fit (fitting at the peptide level instead of the protein level).
+
 ### Extended and new functions
 
-In order to asses the second research question, new functions have been created and existing ones have been modified.
+In order to asses the second research question and try the different alternatives, new functions have been created and existing ones have been modified.
 
 This function is the `simulate_dataset` function modified to calculate effective counts which excludes peptides that are detected in all samples or no samples at all.
 
@@ -1176,7 +1198,7 @@ simulate_dataset_eff <- function(nProt, nPerGroup, npep, alpha, beta, sdPep, sdS
 }
 ```
 
-The following function detects whether a protein is separated between conditions.
+The following function detects whether a protein is separated between conditions, useful to exclude those proteins from the squeezed variance calculation.
 
 ```{r}
 # Function to detect whether a protein is separated between conditions
@@ -1393,6 +1415,8 @@ summarise_eval <- function(df, by = "Method") {
     )
 }
 ```
+
+AUC will be used as an alternative to the bias for those methods in which the bias cannot be calculated (lrt methods). This function will not be used for the fitting and test processes but to explore the dispersion of the simulated and real datasets used.
 
 ```{r}
 # Calculate AUC for a p-values ranking evaluation of the methods
