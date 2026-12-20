@@ -659,6 +659,36 @@ check_invariance <- function(y, n, groups, lv = levels(factor(groups)),
 ```
 
 ```{r}
+# Compares a method run against the same run with the reference group swapped.
+# Expected under invariance: est_rev = -est, se_rev = se, p_rev = p
+compare_invariance <- function(res, res_rev, tol = 1e-6) {
+  safe_max <- function(x) if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+  
+  d_est <- abs(res$est + res_rev$est)   # estimate must flip sign
+  d_se  <- abs(res$se  - res_rev$se)
+  d_p   <- abs(res$p   - res_rev$p)
+  
+  data.frame(
+    max_diff_est  = safe_max(d_est),    # NA for LRT methods (no est)
+    max_diff_se   = safe_max(d_se),
+    max_diff_p    = safe_max(d_p),
+    n_diff_prot   = sum(d_p > tol, na.rm = TRUE),
+    n_na_mismatch = sum(is.na(res$p) != is.na(res_rev$p)),
+    n_prot        = sum(!is.na(res$p)),
+    invariant     = sum(d_p > tol, na.rm = TRUE) == 0 &&
+      sum(is.na(res$p) != is.na(res_rev$p)) == 0
+  )
+}
+
+# Copy of the dataset with the reference group swapped
+reverse_reference <- function(ds) {
+  x <- factor(ds$data$x)
+  ds$data$x <- factor(x, levels = rev(levels(x)))
+  ds
+}
+```
+
+```{r}
 # Per-protein dispersion + candidate drivers. Z = list of peptide x sample 0/1 matrices
 protein_diagnostics <- function(y, n, Z, X, groups) {
   fits <- lapply(seq_len(nrow(y)), function(i) fit_ext(y[i, ], n[i], X, groups))
@@ -924,42 +954,12 @@ Here we will run the following methods in the previously downloaded real dataset
 
 The following methods will be used:
 
-WIP, NEED TO DECIDE WHICH ONES!!!!
-
 1.  Baseline with 0.1 prior + bound = True + deviance (msqrob2 reference/default method)
-2.  Baseline with 0.01 prior
-3.  Baseline with 0.5 prior
-4.  Bayesglm (Cauchy) with scaled = True
-5.  Bayesglm with scaled = False
-6.  Baseline but LRT instead of Wald test (0.1 prior)
-7.  Firth with MPL-Jeffreys (+ Wald test)
-8.  Firth with AS-means (+ Wald test)
-9.  Logistf (+ Wald test)
-10. Firth with MPL-Jeffreys + LRT test
-11. Firth with AS-means + LRT test
-12. Logistf + LRT test
-13. Baseline with 0.1 prior + bound = True + Pearson
-14. Baseline with 0.1 prior + bound = FALSE + Pearson
-15. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins
-16. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + n_effective
-17. Baseline with 0.01 prior + bound = FALSE + Pearson + consider separated proteins + n_effective
-18. Baseline with 0.5 prior + bound = FALSE + Pearson + consider separated proteins + n_effective
-19. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + Base_CDR
-20. Baseline with 0.01 prior + bound = FALSE + Pearson + consider separated proteins + Base_CDR
-21. Baseline with 0.5 prior + bound = FALSE + Pearson + consider separated proteins + Base_CDR
-22. Baseline with 0.1 prior + bound = FALSE + Pearson + consider separated proteins + n_effective + Base_CDR
-23. Baseline with 0.01 prior + bound = FALSE + Pearson + consider separated proteins + n_effective + Base_CDR
-24. Baseline with 0.5 prior + bound = FALSE + Pearson + consider separated proteins + n_effective + Base_CDR
-25. Bernoulli at peptide level
-26. edgeR bound = msqrob, priorCount = 0.1
-27. edgeR bound = msqrob, priorCount = 0.01
-28. edgeR bound = msqrob, priorCount = 0.5
-29. edgeR bound = edgeR native, priorCount = 0.1
-30. edgeR bound = edgeR native, priorCount = 0.01
-31. edgeR bound = edgeR native, priorCount = 0.5
-32. edgeR NO bound, priorCount = 0.1
-33. edgeR NO bound, priorCount = 0.01
-34. edgeR NO bound, priorCount = 0.5
+2.  Baseline with 0.5 prior
+3.  Baseline but LRT instead of Wald test (0.1 prior)
+4.  Firth with MPL-Jeffreys (+ Wald test)
+5.  Baseline with 0.5 prior + bound = FALSE + Pearson + consider separated proteins + n_effective + Base_CDR
+6.  edgeR bound = edgeR native, priorCount = 0.5
 
 ```{r}
 #Prepare variables for the main loop
@@ -991,18 +991,9 @@ methods <- list(
   reference      = baseline(),
  
     #edgeR 
-   # same bound rule as `reference`
-  edger_msqrob_0.1 = edger(bound = "msqrob", priorCount = 0.1),
-  edger_msqrob_0.01 = edger(bound = "msqrob", priorCount = 0.01), 
-  edger_msqrob_0.5 = edger(bound = "msqrob", priorCount = 0.5), 
-   # edgeR's native Poisson bound
-  edger_edgeR_0.1  = edger(bound = "edgeR", priorCount = 0.1),    
-  edger_edgeR_0.01  = edger(bound = "edgeR", priorCount = 0.01),
   edger_edgeR_0.5  = edger(bound = "edgeR", priorCount = 0.5),
-   # no bound
-  edger_none_0.1   = edger(bound = "none", priorCount = 0.1),   
-  edger_none_0.01   = edger(bound = "none", priorCount = 0.01),  
-  edger_none_0.5   = edger(bound = "none", priorCount = 0.5)  
+
+ 
 )
 ```
 
@@ -1100,7 +1091,6 @@ run_bernoulli <- function(config, ds) {
        fits = vector("list", length(sim$Z)),   # no per-protein fits available
        time = fit_time[["elapsed"]])
 }
-
 ```
 
 ```{r}

@@ -923,6 +923,7 @@ methods <- list(
                                              bound = FALSE, separated = TRUE, 
                                              CDR = TRUE),
   baseline_pearson_nb_sep_CDR_0.01     = baseline(priorCount = 0.01,disp = "pearson",
+
                                                  bound = FALSE, separated = TRUE, 
                                                  CDR = TRUE),
   baseline_pearson_nb_sep_CDR_0.5     = baseline(priorCount = 0.5,disp = "pearson",
@@ -1252,7 +1253,7 @@ for (scenario_name in names(simulated_list)) {
     diagnostics = diag_df,
     times       = times_df,
     invariance      = if (length(inv_list)) do.call(rbind, c(inv_list, make.row.names = FALSE)) else NULL,
-    invariance_prot = if (length(inv_prot_list)) do.call(rbind, c(inv_prot_list, make.row.names = FALSE)) else NULL,
+    invariance_prot = if (length(inv_prot_list)) do.call(rbind, c(inv_prot_list, make.row.names = FALSE)) else NULL
   )
 }
 
