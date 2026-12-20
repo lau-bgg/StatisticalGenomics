@@ -788,6 +788,97 @@ saveRDS(simulated_list, "all_datasets_list.rds")
 simulated_list = readRDS("all_datasets_list.rds")
 ```
 
+#### Disgnose dispersion in the simulated datasets.
+
+```{r}
+diag_all <- do.call(rbind, lapply(names(simulated_list), function(s) {
+  ds <- simulated_list[[s]]
+  groups <- factor(ds$data$x)
+  d <- protein_diagnostics(ds$data$y, ds$data$n, ds$data$Z,
+                           model.matrix(~ groups), groups)
+  d$effect   <- ds$parameters$effect
+  d$scenario <- s
+  d
+}))
+diag_all$scenario <- factor(diag_all$scenario, levels = names(simulated_list))
+
+# Separated proteins are excluded; zeros are kept and reported separately
+diag_ok <- diag_all %>%
+  filter(!sep, is.finite(disp_pear)) %>%
+  mutate(disp_plot = pmax(disp_pear, 0.01))   # floor at 0.01 only for the log-scale plots
+
+# How many proteins have exactly zero Pearson dispersion 
+zero_table <- diag_ok %>%
+  group_by(scenario, n) %>%
+  summarise(n_prot   = dplyr::n(),
+            n_zero   = sum(disp_pear == 0),
+            pct_zero = round(100 * n_zero / n_prot, 1),
+            .groups = "drop") %>%
+  filter(n_zero > 0)
+knitr::kable(zero_table)
+
+# Median dispersion per scenario (zeros included) 
+disp_summary <- diag_ok %>%
+  group_by(scenario) %>%
+  summarise(med_pear  = median(disp_pear, na.rm = TRUE),
+            med_dev   = median(disp_dev,  na.rm = TRUE),
+            frac_below1 = mean(disp_pear < 1, na.rm = TRUE),
+            frac_zero   = mean(disp_pear == 0, na.rm = TRUE),
+            .groups = "drop")
+knitr::kable(disp_summary, digits = 3)
+
+# Dispersion vs number of peptides (red line = binomial value 1) 
+# Note: values of exactly 0 are drawn at 0.01
+ggplot(diag_ok, aes(factor(n), disp_plot)) +
+  geom_boxplot() +
+  scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = "Number of peptides", y = "Pearson dispersion (log10)",
+       caption = "Zero dispersion values are shown at 0.01") +
+  theme_bw()
+
+# Distribution of Pearson dispersion by scenario 
+ggplot(diag_ok, aes(disp_plot)) +
+  geom_histogram(bins = 40, fill = "steelblue", colour = "white") +
+  scale_x_log10() +
+  geom_vline(xintercept = 1, colour = "red", linetype = 2) +
+  facet_wrap(~ scenario, scales = "free_y") +
+  labs(x = "Pearson dispersion (log10)", y = "Number of proteins",
+       caption = "Zero dispersion values are shown at 0.01") +
+  theme_bw()
+
+# Candidate drivers of dispersion (n > 1) 
+diag_multi <- filter(diag_ok, n > 1)
+
+ggplot(diag_multi, aes(frac_always, disp_plot)) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(se = FALSE) +
+  scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = "Fraction of always-detected peptides", y = "Pearson dispersion (log10)") +
+  theme_bw()
+
+ggplot(diag_multi, aes(pep_het, disp_plot)) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(se = FALSE) +
+  scale_y_log10() +
+  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = "Peptide heterogeneity (SD of detection rates)", y = "Pearson dispersion (log10)") +
+  theme_bw()
+
+# Correlation with log dispersion (zeros excluded, log(0) = -Inf) 
+diag_multi %>%
+  filter(disp_pear > 0) %>%
+  group_by(scenario) %>%
+  summarise(cor_frac_always = cor(frac_always, log(disp_pear), use = "complete.obs"),
+            cor_pep_het     = cor(pep_het,     log(disp_pear), use = "complete.obs"),
+            .groups = "drop") %>%
+  knitr::kable(digits = 3)
+```
+
 ## GRID to test all methods
 
 Here we will test all the following methods in the previously simulated datasets and evaluate the performance of every method with the metrics.
@@ -1891,7 +1982,7 @@ diag_ok <- diag_all %>%
   filter(!sep, is.finite(disp_pear)) %>%
   mutate(disp_plot = pmax(disp_pear, 0.01))   # floor at 0.01 only for the log-scale plots
 
-# ---- 1. How many proteins have exactly zero Pearson dispersion ----
+# How many proteins have exactly zero Pearson dispersion 
 zero_table <- diag_ok %>%
   group_by(scenario, n) %>%
   summarise(n_prot   = dplyr::n(),
@@ -1901,7 +1992,7 @@ zero_table <- diag_ok %>%
   filter(n_zero > 0)
 knitr::kable(zero_table)
 
-# ---- 2. Median dispersion per scenario (zeros included) ----
+# Median dispersion per scenario (zeros included) 
 disp_summary <- diag_ok %>%
   group_by(scenario) %>%
   summarise(med_pear  = median(disp_pear, na.rm = TRUE),
@@ -1911,7 +2002,7 @@ disp_summary <- diag_ok %>%
             .groups = "drop")
 knitr::kable(disp_summary, digits = 3)
 
-# ---- 3. Dispersion vs number of peptides (red line = binomial value 1) ----
+# Dispersion vs number of peptides (red line = binomial value 1) 
 # Note: values of exactly 0 are drawn at 0.01
 ggplot(diag_ok, aes(factor(n), disp_plot)) +
   geom_boxplot() +
@@ -1922,7 +2013,7 @@ ggplot(diag_ok, aes(factor(n), disp_plot)) +
        caption = "Zero dispersion values are shown at 0.01") +
   theme_bw()
 
-# ---- 4. Distribution of Pearson dispersion by scenario ----
+# Distribution of Pearson dispersion by scenario 
 ggplot(diag_ok, aes(disp_plot)) +
   geom_histogram(bins = 40, fill = "steelblue", colour = "white") +
   scale_x_log10() +
@@ -1932,7 +2023,7 @@ ggplot(diag_ok, aes(disp_plot)) +
        caption = "Zero dispersion values are shown at 0.01") +
   theme_bw()
 
-# ---- 5. Candidate drivers of dispersion (n > 1) ----
+# Candidate drivers of dispersion (n > 1) 
 diag_multi <- filter(diag_ok, n > 1)
 
 ggplot(diag_multi, aes(frac_always, disp_plot)) +
@@ -1953,7 +2044,7 @@ ggplot(diag_multi, aes(pep_het, disp_plot)) +
   labs(x = "Peptide heterogeneity (SD of detection rates)", y = "Pearson dispersion (log10)") +
   theme_bw()
 
-# ---- 6. Correlation with log dispersion (zeros excluded, log(0) = -Inf) ----
+# Correlation with log dispersion (zeros excluded, log(0) = -Inf) 
 diag_multi %>%
   filter(disp_pear > 0) %>%
   group_by(scenario) %>%
