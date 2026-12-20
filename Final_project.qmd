@@ -10,7 +10,7 @@ editor: visual
 In a proteomics context, this projects evaluates how to model the "count component" of the hurdle model in `msqrob2`. This model is the number of peptides detected per protein in each sample. Currently this method fits a logistic binomial bwith a pseudo-count parameter (`priorCount = 0.1` ), estimates a dispersion per protein and moderates it using empirical Bayes (bounding the moderated dispersion from below to 1). Finally, it uses a Wald test for the contrast. However this approach has two main drawbacks:
 
 1.  **Separation**. When a protein is detected in all the samples of a group but in any of the other group has an infinite maximum likelihood estimate. This is handled with the `priorCount` yet the results are to dependent on its value
-2.  **Dispersion**. The peptide data can have a dispersion below than the expected by the binomial because the peptides can differ in detectability, but it can also have a dispersion greater than the expected. Bounding the dispersion to 1 can make the tests too conservative and not bounding it to 1, too liberal.
+2.  **Dispersion**. The peptide data can have a dispersion below than the expected by the binomial because the peptides can differ in detectability, but it can also have a dispersion greater than the expected due to variations between samples. Bounding the dispersion to 1 can make the tests too conservative and not bounding it to 1, too liberal.
 
 Consequently, this project is organised in three research questions:
 
@@ -1139,9 +1139,31 @@ This test involving extreme separation confirmed that the functions (`fit_logist
 
 ## Research question 2
 
+Underdispersion can be caused by the different detectability of peptides in a certain protein. Peptides that are almost always or never detected, for instance, have a lower variance than the one expected by the binomial model (dispersion \< 1). On the other side, overdispersion can also happen when samples have more variability than expected (loading, sample processing).
+
+These phenomena have an impact in the overall results of the analysis and need to be corrected for. For example, in an underdispersion scenario (or in extreme cases with separated proteins, whose dispersion is close to zero), when applying the statistical moderated test, variances weighted by their dispersion are squeeze into a common variance. Those invariant peptides lead to lower dispersions, which lead to a lower squeeze common variance, which, in the end, leads to a greater statistic and more significant values (false positives). However, using a bound of 1 in the dispersion to prevent this from happen can cause a decrease in sensitivity and power. That is why here we are going to study other alternatives that could correct for separation, invariant peptides and sample differences.
+
+All methods will be based on a basic GLM approach through a binomial fit, and each new method will change one parameter with respect to the previous one:
+
+- Baseline fit model (with bound at 1)
+
+- Baseline fit model with bound at 1 using Pearson dispersion instead of the deviance-based dispersion.
+
+- Baseline fit model using Pearson dispersion without bound at 1.
+
+- Baseline fit model without bound at 1, using Pearson dispersion and excluding separated proteins from the squeezed variance calculation.
+
+- Baseline fit model without bound at 1, using Pearson dispersion, excluding separated proteins from the squeezed variance calculation and excluding invariant peptides from the analysis.
+
+- Baseline fit model without bound at 1, using Pearson dispersion, excluding separated proteins from the squeezed variance calculation and adjusting the model by condition and sample detection rate.
+
+- Baseline fit model without bound at 1, using Pearson dispersion, excluding separated proteins from the squeezed variance calculation, adjusting the model by condition and sample detection rate and also excluding invariant peptides from the analysis.
+
+- GLM using Bernoulli fit (fitting at the peptide level instead of the protein level).
+
 ### Extended and new functions
 
-In order to asses the second research question, new functions have been created and existing ones have been modified.
+In order to asses the second research question and try the different alternatives, new functions have been created and existing ones have been modified.
 
 This function is the `simulate_dataset` function modified to calculate effective counts which excludes peptides that are detected in all samples or no samples at all.
 
@@ -1176,7 +1198,7 @@ simulate_dataset_eff <- function(nProt, nPerGroup, npep, alpha, beta, sdPep, sdS
 }
 ```
 
-The following function detects whether a protein is separated between conditions.
+The following function detects whether a protein is separated between conditions, useful to exclude those proteins from the squeezed variance calculation.
 
 ```{r}
 # Function to detect whether a protein is separated between conditions
@@ -1396,6 +1418,8 @@ summarise_eval <- function(df, by = "Method") {
 }
 ```
 
+AUC will be used as an alternative to the bias for those methods in which the bias cannot be calculated (lrt methods). This function will not be used for the fitting and test processes but to explore the dispersion of the simulated and real datasets used.
+
 ```{r}
 # Calculate AUC for a p-values ranking evaluation of the methods
 auc_eval <- function(df, by = "Method") {
@@ -1538,6 +1562,42 @@ protein_diagnostics <- function(y, n, Z, X, groups) {
 }
 ```
 
-### Comparison of the different fitters
+## Research question 3
 
-We have prepared all this functions and approaches so that now every combination can be compared
+1.  **Where else in the course did we model counts and what was the denominator or reference for those counts?**
+
+    We have seen RNAseq count data using packages like DESeq2 (Median-of-ratios size factors) and edgeR (TMM normalization factors). We used negative binomial distribution for raw integer counts, and use a size factor, normalization factor, or log-offset as the common reference or denominator so comparisons across samples are fair.
+
+2.  **How did the course account for differences between samples that are not of interest and what is their analogue for peptide detection?**
+
+    Known technical/biological covariates (Design Matrix): Include known variables directly in your generalized linear model (GLM) formula such as \~ batch + sex + condition. The model estimates the effect of condition while holding batch or sex constant. Paired or repeated measures (Blocking): When samples come from the same donor or subject across treatments, include the subject ID (\~ subject + treatment) or use a mixed-effects model (dream / limma-voom with duplicateCorrelation) to absorb baseline donor-to-donor differences. In mass spectrometry (MS) proteomics, you measure continuous precursor or fragment ion intensities (typically log2-transformed) rather than discrete read counts. Instead of Poisson/negative binomial GLMs with size-factor offsets, proteomics uses linear models (such as limma or MSstats) and addresses analogous unwanted differences. In RNA-seq, you keep raw counts and pass size factors as offsets because variance depends strongly on mean count. In peptide MS, you take $\log_2(\text{intensity})$, subtract each sample's median (or apply cyclic loess/VSN) so sample distributions align, include LC-MS run/plex and peptide ID in a linear or mixed-effects model (such as limma or msqrob2), and summarize peptides up to protein-level fold changes.
+
+3.  **How did the course handle features that carry little or no information and under which condition is removing them valid?**
+
+    To handle uninformative features (like near-zero count genes in RNA-seq or rarely detected peptides in MS proteomics), you remove them via independent filtering before hypothesis testing or shrink/regularize their estimates. Removing them is statistically valid only if the filtering criterion is independent of the test statistic (and sample group labels) under the null hypothesis.
+
+4.  **Which test did the course use for count models and how do they behave when an estimate diverges?**
+
+    For discrete count models (Poisson or Negative Binomial GLMs in RNA-seq), the valid filtering criteria are overall mean normalized count and total count / minimum CPM across samples Bourgon et al. 2010. Overall variance across samples is NOT valid for count models Bourgon et al. 2010 because count variance is mathematically coupled to the mean (Var(K) = μ + α μ²). When an estimate diverges, most commonly due to complete separation (all zeros in one group and positive counts in another), standard maximum likelihood estimation (MLE) pushes the log-fold change toward ±∞, which requires penalized likelihood or empirical Bayes shrinkage to stabilize (Wald test).
+
+5.  **How did the course moderate variances and odes that pipeline allow underdisperion?**
+
+    We moderate variances (or dispersion parameters) using Empirical Bayes shrinkage across all features, which pulls noisy, feature-specific variance estimates toward a smooth global or mean-dependent trend. Whether a pipeline allows underdispersion (variance lower than the Poisson expectation, Var(K) \< μ) depends on the model formulation: standard negative binomial models (DESeq2 and classic edgeR) do not allow underdispersion because dispersion α ≥ 0, whereas quasi-likelihood edgeR (glmQLFit) and limma-voom do allow underdispersion relative to the Poisson/trend line.
+
+## Grid implementation
+
+Until now, we have been understanding the different approaches that are being taken into consideration and creating all the functions needed. The next step is applying them to some synthetic data (2000 proteins, 2 conditions with 5 samples each). This synthetic data consideres four different scenarios:
+
+- binomial: Theoretical scenario. Each peptides of a protein has the same probability in each sample and theoretical dispersion is 1
+
+- underdispersion: `sdPeP = 3; sdSample = 0`. Each peptides has its own probability therefore causing an underdispersion scenario.
+
+- overdispersion: `sdPeP = 0; sdSample = 1.`
+
+- mixed: `sdPeP = 1; sdSample = 0.5` It has moderated dispersion between peptides of the same sample and between samples. This is the most similar scenario to real-data.
+
+### Conclusions
+
+Peculiaridades que conviene tener presentes El efecto de muestra u es el mismo para todas las proteínas. Se genera una sola vez por dataset, fuera del bucle de proteínas. Por eso CDR, que usa la tasa global de detección por muestra, funciona tan bien en overdispersion y mixed. Es una ventaja que quizá no tenga con datos reales. La dispersión no es 1 en binomial. La mediana sale de 0.51 a 0.84 aunque la dispersión verdadera sea 1. Es una propiedad del estimador (con 8 g.l., probabilidades extremas, conteos pequeños y el priorCount 0.1) y no un fallo de la simulación. Conviene no tomar el 1 como único valor de referencia. La separación es muy frecuente con n pequeño: 58–76 % con n=1 y 2–12 % con n=30, y es más alta en underdispersion con n=1 (76 %) por los péptidos casi deterministas. Las 2000 proteínas son las mismas en los cuatro escenarios. Los efectos y alpha coinciden, así que puedes comparar el mismo conjunto de proteínas entre escenarios.
+
+Un matiz sobre la lectura: en este diseño, "over" y "under" no son una propiedad de la proteína sino del mecanismo. La sobredispersión viene de la correlación entre muestras y la subdispersión de la heterogeneidad entre péptidos. Si quieres elegir método para datos reales, mira cuál de esos dos mecanismos podría aparecer.
