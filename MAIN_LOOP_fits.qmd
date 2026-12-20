@@ -1554,3 +1554,65 @@ ggplot(auc_sep, aes(Method, AUC, fill = sep_group)) +
   geom_col(position = "dodge") + coord_flip(ylim = c(0.5, 1)) +
   facet_wrap(~ scenario, nrow = 1) + theme_bw()
 ```
+
+Table and plot for invariance
+
+```{r}
+# 1. Table: one row per method (non-invariant first)
+# Uses inv_all (scenario x Method). For the quick test, inv_test works the same.
+inv_summary <- inv_all %>%
+  group_by(Method) %>%
+  summarise(
+    scenarios_failed = sum(!invariant),
+    n_scenarios      = n(),
+    max_diff_p       = max(max_diff_p, na.rm = TRUE),
+    mean_prot_diff   = mean(n_diff_prot),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(max_diff_p))
+
+knitr::kable(inv_summary, digits = 10)
+
+# 2. Plot: max |p - p_rev| per method and scenario (log scale)
+# Dashed line = tolerance. Methods above it depend on the reference group.
+floor_val <- 1e-16
+inv_tol   <- 1e-6
+
+ggplot(inv_all, aes(x = Method, colour = invariant)) +
+  geom_segment(aes(xend = Method,
+                   y    = floor_val,
+                   yend = pmax(max_diff_p, floor_val)),
+               linewidth = 3.5) +
+  geom_hline(yintercept = inv_tol, colour = "red", linetype = 2) +
+  scale_y_log10(limits = c(floor_val, 1)) +
+  scale_colour_manual(values = c(`TRUE` = "steelblue", `FALSE` = "firebrick")) +
+  coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = NULL,
+       y = "Max |p - p(reversed reference)| (log10)",
+       colour = "Invariant",
+       caption = "Red line = tolerance; values below 1e-16 drawn at 1e-16") +
+  theme_bw()
+#  3. Practical impact: proteins whose significance (p < 0.05) flips
+# Needs the per-protein table; only proteins above tolerance are stored there.
+if (!is.null(inv_prot_all)) {
+  flip_tbl <- inv_prot_all %>%
+    group_by(scenario, Method) %>%
+    summarise(n_above_tol = n(),
+              n_flip_05   = sum((p < 0.05) != (p_rev < 0.05), na.rm = TRUE),
+              max_abs_dp  = max(abs(p - p_rev), na.rm = TRUE),
+              .groups = "drop") %>%
+    arrange(desc(n_flip_05))
+  knitr::kable(flip_tbl, digits = 4)
+  
+  # Original vs reversed p-values: points off the diagonal = dependence on reference
+  ggplot(inv_prot_all, aes(p, p_rev, colour = effect)) +
+    geom_abline(slope = 1, intercept = 0, linetype = 2) +
+    geom_point(alpha = 0.5, size = 1) +
+    geom_hline(yintercept = 0.05, colour = "grey60") +
+    geom_vline(xintercept = 0.05, colour = "grey60") +
+    facet_wrap(~ Method) +
+    labs(x = "p-value", y = "p-value (reference swapped)", colour = "Effect") +
+    theme_bw()
+}
+```
