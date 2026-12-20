@@ -1466,7 +1466,7 @@ for (nm in save_tables) {
 ```{r}
 #results = readRDS("results_by_scenario.rds")
 # Check that dataset_list is in the environment !! 
-
+tables_dir   <- "tablesREAL"
 summary_all      <- readRDS(file.path(tables_dir, "summary_all.rds"))
 summary_n        <- readRDS(file.path(tables_dir, "summary_n.rds"))
 power_all        <- readRDS(file.path(tables_dir, "power_all.rds"))
@@ -1475,6 +1475,7 @@ times_all        <- readRDS(file.path(tables_dir, "times_all.rds"))
 eval_all         <- readRDS(file.path(tables_dir, "eval_all.rds"))
 diag_all         <- readRDS(file.path(tables_dir, "diag_all.rds"))
 inv_all          <- readRDS(file.path(tables_dir, "inv_all.rds"))
+inv_prot_all     <- readRDS(file.path(tables_dir, "inv_prot_all.rds"))
 ```
 
 ```{r}
@@ -1578,6 +1579,24 @@ ggplot(mock_summary, aes(Method, Type1_05_mean)) +
   geom_hline(yintercept = 0.05, colour = "red", linetype = 2) +
   coord_flip() +
   labs(x = NULL, y = "Type I error at 0.05 (mean ± SD over splits)") +
+  theme_bw()
+```
+
+```{r}
+mock_fdr <- eval_all %>%
+  filter(grepl("^mock_", scenario)) %>%
+  group_by(scenario, Method) %>%
+  mutate(fdr_bh = p.adjust(p, method = "BH")) %>%
+  summarise(N_sig = sum(fdr_bh < 0.05, na.rm = TRUE),
+            any_discovery = N_sig > 0,
+            .groups = "drop")
+
+ggplot(mock_fdr, aes(Method, N_sig)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = N_sig), hjust = -0.2, size = 3) +
+  coord_flip() +
+  facet_wrap(~ scenario, nrow = 1) +
+  labs(x = NULL, y = "False discoveries at 5% FDR (mock: all proteins are null)") +
   theme_bw()
 ```
 

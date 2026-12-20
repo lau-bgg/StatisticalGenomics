@@ -1390,6 +1390,7 @@ times_all        <- readRDS(file.path(tables_dir, "times_all.rds"))
 eval_all         <- readRDS(file.path(tables_dir, "eval_all.rds"))
 diag_all         <- readRDS(file.path(tables_dir, "diag_all.rds"))
 inv_all          <- readRDS(file.path(tables_dir, "inv_all.rds"))
+inv_prot_all     <- readRDS(file.path(tables_dir, "inv_prot_all.rds"))
 ```
 
 ```{r}
