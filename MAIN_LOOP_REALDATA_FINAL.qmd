@@ -1055,7 +1055,7 @@ methods <- list(
   
   # Firth
   baseline_lrt       = baseline(test = "lrt"),
-  firth_mpl_wald     = firth("MPL_Jeffreys"),
+  firth_mpl_lrt      = firth("MPL_Jeffreys", test = "lrt"),
   
   # Baseline variants for dispersion analysis
   pearson_neff_CDR_0.5 = baseline(priorCount = 0.5,disp = "pearson",
