@@ -788,7 +788,7 @@ saveRDS(simulated_list, "all_datasets_list.rds")
 simulated_list = readRDS("all_datasets_list.rds")
 ```
 
-#### Disgnose dispersion in the simulated datasets.
+#### Diagnose dispersion in the simulated datasets.
 
 ```{r}
 diag_all <- do.call(rbind, lapply(names(simulated_list), function(s) {
@@ -968,39 +968,20 @@ methods <- list(
 
   
   # Baseline variants for dispersion analysis
-  baseline_pearson_b              = baseline(disp = "pearson"),
-  baseline_pearson_nb             = baseline(disp = "pearson", bound = FALSE),
-  baseline_pearson_nb_sep         = baseline(disp = "pearson", bound = FALSE,
+  pearson_bnd_0.5              = baseline(disp = "pearson"),
+  pearson_unb_0.5             = baseline(disp = "pearson", bound = FALSE),
+  pearson_exc_sep_0.5        = baseline(disp = "pearson", bound = FALSE,
                                              separated = TRUE),
   
-  baseline_pearson_nb_sep_neff_0.1    = baseline(priorCount = 0.1,disp = "pearson",
-                                                 bound = FALSE,separated = TRUE,
-                                                 n_eff = TRUE),
-  baseline_pearson_nb_sep_neff_0.01    = baseline(priorCount = 0.01,disp = "pearson",
-                                                 bound = FALSE,separated = TRUE,
-                                                 n_eff = TRUE),
-  baseline_pearson_nb_sep_neff_0.5    = baseline(priorCount = 0.5,disp = "pearson",
+  pearson_neff_0.5    = baseline(priorCount = 0.5,disp = "pearson",
                                                  bound = FALSE,separated = TRUE,
                                                  n_eff = TRUE),
   
-  baseline_pearson_nb_sep_CDR_0.1    = baseline(priorCount = 0.1,disp = "pearson",
-                                             bound = FALSE, separated = TRUE, 
-                                             CDR = TRUE),
-  baseline_pearson_nb_sep_CDR_0.01     = baseline(priorCount = 0.01,disp = "pearson",
-                                                 bound = FALSE, separated = TRUE, 
-                                                 CDR = TRUE),
-  baseline_pearson_nb_sep_CDR_0.5     = baseline(priorCount = 0.5,disp = "pearson",
+  pearson_CDR_0.5     = baseline(priorCount = 0.5,disp = "pearson",
                                                  bound = FALSE, separated = TRUE, 
                                                  CDR = TRUE),
   
-  baseline_pearson_nb_sep_neff_CDR_0.1 = baseline(priorCount = 0.1,disp = "pearson",
-                                                  bound = FALSE, separated = TRUE, 
-                                                  n_eff = TRUE, CDR = TRUE),
-  baseline_pearson_nb_sep_neff_CDR_0.01 = baseline(priorCount = 0.01,
-                                                   disp ="pearson",
-                                                   bound = FALSE, separated = TRUE, 
-                                                   n_eff = TRUE, CDR = TRUE),
-  baseline_pearson_nb_sep_neff_CDR_0.5 = baseline(priorCount = 0.5,disp = "pearson",
+  pearson_neff_CDR_0.5 = baseline(priorCount = 0.5,disp = "pearson",
                                                   bound = FALSE, separated = TRUE, 
                                                   n_eff = TRUE, CDR = TRUE),
   # Bernoulli
@@ -1008,16 +989,10 @@ methods <- list(
   
   #edgeR 
    # same bound rule as `reference`
-  edger_msqrob_0.1 = edger(bound = "msqrob", priorCount = 0.1),
-  edger_msqrob_0.01 = edger(bound = "msqrob", priorCount = 0.01), 
   edger_msqrob_0.5 = edger(bound = "msqrob", priorCount = 0.5), 
    # edgeR's native Poisson bound
-  edger_edgeR_0.1  = edger(bound = "edgeR", priorCount = 0.1),    
-  edger_edgeR_0.01  = edger(bound = "edgeR", priorCount = 0.01),
   edger_edgeR_0.5  = edger(bound = "edgeR", priorCount = 0.5),
    # no bound
-  edger_none_0.1   = edger(bound = "none", priorCount = 0.1),   
-  edger_none_0.01   = edger(bound = "none", priorCount = 0.01),  
   edger_none_0.5   = edger(bound = "none", priorCount = 0.5)  
 )
 ```
@@ -1602,8 +1577,7 @@ times_RQ1 %>%
 
 ```{r}
 # Filter by methods related to dispersion problem (RQ2)
-#RQ2_methods = c("reference", "pearson_bnd", "pearson_unb", "pearson_exc_sep", "pearson_neff_0.1", "pearson_neff_0.01", "pearson_neff_0.5", "pearson_CDR_0.1", "pearson_CDR_0.01", "pearson_CDR_0.5", "pearson_neff_CDR_0.1", "pearson_neff_CDR_0.01", "pearson_neff_CDR_0.5", "bernoulli")
-RQ2_methods = c("reference", "baseline_pearson_b", "baseline_pearson_nb", "baseline_pearson_nb_sep", "baseline_pearson_nb_sep_neff_0.1", "baseline_pearson_nb_sep_neff_0.01", "baseline_pearson_nb_sep_neff_0.5", "baseline_pearson_nb_sep_CDR_0.1", "baseline_pearson_nb_sep_CDR_0.01", "baseline_pearson_nb_sep_CDR_0.5", "baseline_pearson_nb_sep_neff_CDR_0.1", "baseline_pearson_nb_sep_neff_CDR_0.01", "baseline_pearson_nb_sep_neff_CDR_0.5", "bernoulli")
+RQ2_methods = c("reference", "pearson_bnd", "pearson_unb", "pearson_exc_sep", "pearson_neff_0.5", "pearson_CDR_0.5", "pearson_neff_CDR_0.5", "bernoulli")
 
 summary_RQ2 <- summary_all[summary_all$Method %in% RQ2_methods, ]
 summary_n_RQ2   <- summary_n[summary_n$Method %in% RQ2_methods, ]
@@ -1808,7 +1782,7 @@ times_RQ2 %>%
 
 ```{r}
 # Filter by alternative methods (RQ3)
-RQ3_methods = c("reference", "edger_msqrob_0.1", "edger_msqrob_0.01", "edger_msqrob_0.5", "edger_edgeR_0.1", "edger_edgeR_0.01", "edger_edgeR_0.5", "edger_none_0.1", "edger_none_0.01", "edger_none_0.5")
+RQ3_methods = c("reference", "edger_msqrob_0.5", "edger_edgeR_0.5", "edger_none_0.5")
 
 summary_RQ3 <- summary_all[summary_all$Method %in% RQ3_methods, ]
 summary_n_RQ3   <- summary_n[summary_n$Method %in% RQ3_methods, ]
