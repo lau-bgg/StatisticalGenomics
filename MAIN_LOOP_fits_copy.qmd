@@ -1976,108 +1976,7 @@ times_RQ3 %>%
   knitr::kable(digits = 3, caption = "Mean fitting time (s)")
 ```
 
-```{r}
-# Separated proteins are excluded; zeros are kept and reported separately
-diag_ok <- diag_all %>%
-  filter(!sep, is.finite(disp_pear)) %>%
-  mutate(disp_plot = pmax(disp_pear, 0.01))   # floor at 0.01 only for the log-scale plots
-
-# How many proteins have exactly zero Pearson dispersion 
-zero_table <- diag_ok %>%
-  group_by(scenario, n) %>%
-  summarise(n_prot   = dplyr::n(),
-            n_zero   = sum(disp_pear == 0),
-            pct_zero = round(100 * n_zero / n_prot, 1),
-            .groups = "drop") %>%
-  filter(n_zero > 0)
-knitr::kable(zero_table)
-
-# Median dispersion per scenario (zeros included) 
-disp_summary <- diag_ok %>%
-  group_by(scenario) %>%
-  summarise(med_pear  = median(disp_pear, na.rm = TRUE),
-            med_dev   = median(disp_dev,  na.rm = TRUE),
-            frac_below1 = mean(disp_pear < 1, na.rm = TRUE),
-            frac_zero   = mean(disp_pear == 0, na.rm = TRUE),
-            .groups = "drop")
-knitr::kable(disp_summary, digits = 3)
-
-# Dispersion vs number of peptides (red line = binomial value 1) 
-# Note: values of exactly 0 are drawn at 0.01
-ggplot(diag_ok, aes(factor(n), disp_plot)) +
-  geom_boxplot() +
-  scale_y_log10() +
-  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
-  facet_wrap(~ scenario, nrow = 1) +
-  labs(x = "Number of peptides", y = "Pearson dispersion (log10)",
-       caption = "Zero dispersion values are shown at 0.01") +
-  theme_bw()
-
-# Distribution of Pearson dispersion by scenario 
-ggplot(diag_ok, aes(disp_plot)) +
-  geom_histogram(bins = 40, fill = "steelblue", colour = "white") +
-  scale_x_log10() +
-  geom_vline(xintercept = 1, colour = "red", linetype = 2) +
-  facet_wrap(~ scenario, scales = "free_y") +
-  labs(x = "Pearson dispersion (log10)", y = "Number of proteins",
-       caption = "Zero dispersion values are shown at 0.01") +
-  theme_bw()
-
-# Candidate drivers of dispersion (n > 1) 
-diag_multi <- filter(diag_ok, n > 1)
-
-ggplot(diag_multi, aes(frac_always, disp_plot)) +
-  geom_point(alpha = 0.3) +
-  geom_smooth(se = FALSE) +
-  scale_y_log10() +
-  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
-  facet_wrap(~ scenario, nrow = 1) +
-  labs(x = "Fraction of always-detected peptides", y = "Pearson dispersion (log10)") +
-  theme_bw()
-
-ggplot(diag_multi, aes(pep_het, disp_plot)) +
-  geom_point(alpha = 0.3) +
-  geom_smooth(se = FALSE) +
-  scale_y_log10() +
-  geom_hline(yintercept = 1, colour = "red", linetype = 2) +
-  facet_wrap(~ scenario, nrow = 1) +
-  labs(x = "Peptide heterogeneity (SD of detection rates)", y = "Pearson dispersion (log10)") +
-  theme_bw()
-
-# Correlation with log dispersion (zeros excluded, log(0) = -Inf) 
-diag_multi %>%
-  filter(disp_pear > 0) %>%
-  group_by(scenario) %>%
-  summarise(cor_frac_always = cor(frac_always, log(disp_pear), use = "complete.obs"),
-            cor_pep_het     = cor(pep_het,     log(disp_pear), use = "complete.obs"),
-            .groups = "drop") %>%
-  knitr::kable(digits = 3)
-```
-
-```{r}
-inv_all <- do.call(rbind, lapply(names(simulated_list), function(s) {
-  d   <- simulated_list[[s]]$data
-  out <- check_invariance(d$y, d$n, groups = d$x)$summary
-  out$scenario <- s
-  out
-}))
-knitr::kable(inv_all, digits = 8)
-```
-
-```{r}
-times_all %>%
-  group_by(Method) %>% summarise(elapsed = mean(elapsed)) %>%
-  ggplot(aes(reorder(Method, elapsed), elapsed)) +
-  geom_col() + coord_flip() + scale_y_log10() +
-  labs(x = NULL, y = "Mean fitting time (s, log10)") + theme_bw()
-```
-
-```{r}
-ggplot(summary_all, aes(Type1_05, Power_05, colour = Method)) +
-  geom_point(size = 2) +
-  geom_vline(xintercept = 0.05, linetype = 2) +
-  facet_wrap(~ scenario) + theme_bw()
-```
+### General evaluation metrics for separated proteins
 
 Check for results specifically in separated proteins
 
@@ -2135,4 +2034,16 @@ auc_sep <- auc_eval(eval_sep, c("scenario", "Method", "sep_group"))
 ggplot(auc_sep, aes(Method, AUC, fill = sep_group)) +
   geom_col(position = "dodge") + coord_flip(ylim = c(0.5, 1)) +
   facet_wrap(~ scenario, nrow = 1) + theme_bw()
+```
+
+### Invariance towards reference level
+
+```{r}
+inv_all <- do.call(rbind, lapply(names(simulated_list), function(s) {
+  d   <- simulated_list[[s]]$data
+  out <- check_invariance(d$y, d$n, groups = d$x)$summary
+  out$scenario <- s
+  out
+}))
+knitr::kable(inv_all, digits = 8)
 ```
