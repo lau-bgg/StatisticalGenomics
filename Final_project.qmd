@@ -1,6 +1,6 @@
 ---
 title: "Final Report"
-format: html
+format: pdf
 author: Laura Barreales Gómez, Nerea Barrio Cabezas, Sara Lévano Fraguas and Jaime Salama García
 editor: visual
 ---
