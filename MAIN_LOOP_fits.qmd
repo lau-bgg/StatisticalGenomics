@@ -694,6 +694,38 @@ check_invariance <- function(y, n, groups, lv = levels(factor(groups)),
 }
 ```
 
+New functions to check invariance in every method
+
+```{r}
+# Compares a method run against the same run with the reference group swapped.
+# Expected under invariance: est_rev = -est, se_rev = se, p_rev = p
+compare_invariance <- function(res, res_rev, tol = 1e-6) {
+  safe_max <- function(x) if (all(is.na(x))) NA_real_ else max(x, na.rm = TRUE)
+  
+  d_est <- abs(res$est + res_rev$est)   # estimate must flip sign
+  d_se  <- abs(res$se  - res_rev$se)
+  d_p   <- abs(res$p   - res_rev$p)
+  
+  data.frame(
+    max_diff_est  = safe_max(d_est),    # NA for LRT methods (no est)
+    max_diff_se   = safe_max(d_se),
+    max_diff_p    = safe_max(d_p),
+    n_diff_prot   = sum(d_p > tol, na.rm = TRUE),
+    n_na_mismatch = sum(is.na(res$p) != is.na(res_rev$p)),
+    n_prot        = sum(!is.na(res$p)),
+    invariant     = sum(d_p > tol, na.rm = TRUE) == 0 &&
+      sum(is.na(res$p) != is.na(res_rev$p)) == 0
+  )
+}
+
+# Copy of the dataset with the reference group swapped
+reverse_reference <- function(ds) {
+  x <- factor(ds$data$x)
+  ds$data$x <- factor(x, levels = rev(levels(x)))
+  ds
+}
+```
+
 ```{r}
 # Per-protein dispersion + candidate drivers. Z = list of peptide x sample 0/1 matrices
 protein_diagnostics <- function(y, n, Z, X, groups) {
@@ -1100,7 +1132,8 @@ Now run the grid:
 
 ```{r, output: false}
 # Main loop
-
+do_invariance <- TRUE
+inv_tol       <- 1e-6
 results <- list()
 
 for (scenario_name in names(simulated_list)) {
@@ -1111,6 +1144,9 @@ for (scenario_name in names(simulated_list)) {
   res_list <- list() 
   fits_list <- list() 
   method_info <- list()
+  ds_rev <- reverse_reference(ds)
+  inv_list <- list() 
+  inv_prot_list <- list()
   
   # Inner loop: one iteration per method 
   for (method_name in names(methods)) {
@@ -1133,6 +1169,34 @@ for (scenario_name in names(simulated_list)) {
     fits_list[[method_name]] <- run$fits
     method_info[[method_name]] <- list(config = methods[[method_name]],
                                        time   = run$time)
+    
+    # Invariance check: refit with the reference group swapped
+    if (do_invariance) {
+      run_rev <- tryCatch(
+        run_method(config, ds_rev),
+        error = function(e) {
+          message("INVARIANCE FAILED: ", method_name, ": ", conditionMessage(e))
+          NULL
+        }
+      )
+      if (!is.null(run_rev)) {
+        inv_list[[method_name]] <- cbind(
+          scenario = scenario_name, Method = method_name,
+          compare_invariance(run$res, run_rev$res, tol = inv_tol)
+        )
+        # Per-protein detail, only for proteins above tolerance
+        bad <- which(abs(run$res$p - run_rev$res$p) > inv_tol |
+                       is.na(run$res$p) != is.na(run_rev$res$p))
+        if (length(bad) > 0) {
+          inv_prot_list[[method_name]] <- data.frame(
+            scenario = scenario_name, Method = method_name, prot = bad,
+            n = ds$parameters$n_pep[bad], effect = ds$parameters$effect[bad],
+            est = run$res$est[bad], est_rev = run_rev$res$est[bad],
+            p = run$res$p[bad], p_rev = run_rev$res$p[bad])
+        }
+      }
+    }
+    
     
   }
   
@@ -1186,7 +1250,9 @@ for (scenario_name in names(simulated_list)) {
     power       = power_df,
     auc         = auc_df,
     diagnostics = diag_df,
-    times       = times_df
+    times       = times_df,
+    invariance      = if (length(inv_list)) do.call(rbind, c(inv_list, make.row.names = FALSE)) else NULL,
+    invariance_prot = if (length(inv_prot_list)) do.call(rbind, c(inv_prot_list, make.row.names = FALSE)) else NULL,
   )
 }
 
@@ -1196,35 +1262,55 @@ saveRDS(results, "results_by_scenario.rds")
 Reads all the data and creates separated dir with the tables:
 
 ```{r}
-stack <- function(part) do.call(rbind, c(lapply(results, `[[`, part), make.row.names = FALSE))
+# Config: change only these lines to switch between simulated and real data 
+dataset_list <- simulated_list      # or real_list
+results_obj  <- results             # or results_real
+tables_dir   <- "tables"            # or "tablesREAL"
 
-eval_all  <- stack("eval")
-power_all <- stack("power")
-auc_all   <- stack("auc")          
-diag_all  <- stack("diagnostics")
-times_all <- stack("times")
+#  Stack one table from all scenarios
+stack <- function(part) {
+  parts <- lapply(results_obj, `[[`, part)
+  parts <- Filter(Negate(is.null), parts)   # skip scenarios without this table
+  if (length(parts) == 0) return(NULL)
+  do.call(rbind, c(parts, make.row.names = FALSE))
+}
 
-# Keep method and scenario order in tables and plots
-for (nm in c("eval_all", "power_all", "auc_all", "times_all")) {
+eval_all     <- stack("eval")
+power_all    <- stack("power")
+auc_all      <- stack("auc")
+diag_all     <- stack("diagnostics")
+times_all    <- stack("times")
+inv_all      <- stack("invariance")
+inv_prot_all <- stack("invariance_prot")   # NULL if every method is invariant
+
+# ---- Keep method and scenario order in tables and plots ----
+for (nm in c("eval_all", "power_all", "auc_all", "times_all", "inv_all", "inv_prot_all")) {
   df <- get(nm)
-  df$Method   <- factor(df$Method, levels = names(methods))
-  df$scenario <- factor(df$scenario, levels = names(simulated_list))
+  if (is.null(df)) next
+  df$Method   <- factor(df$Method,   levels = names(methods))
+  df$scenario <- factor(df$scenario, levels = names(dataset_list))
   assign(nm, df)
 }
-diag_all$scenario <- factor(diag_all$scenario, levels = names(simulated_list))
+diag_all$scenario <- factor(diag_all$scenario, levels = names(dataset_list))
 
-# Summaries
+# ---- Summaries ----
 summary_all <- summarise_eval(eval_all, c("scenario", "Method"))
 summary_n   <- summarise_eval(eval_all, c("scenario", "Method", "nstrat"))
 
-# Save: light tables (without fits, which are heavy)
-dir.create("tables", showWarnings = FALSE)
-for (nm in c("summary_all", "summary_n", "power_all", "auc_all", "times_all")) {
-  saveRDS(get(nm), file.path("tables", paste0(nm, ".rds")))
-  write.csv(get(nm), file.path("tables", paste0(nm, ".csv")), row.names = FALSE)
+# ---- Save tables (light, without fits) ----
+dir.create(tables_dir, showWarnings = FALSE)
+
+save_tables <- c("summary_all", "summary_n", "power_all", "auc_all", "times_all",
+                 "eval_all", "diag_all", "inv_all", "inv_prot_all")
+for (nm in save_tables) {
+  obj <- get(nm)
+  if (is.null(obj)) next                            # nothing to save
+  saveRDS(obj, file.path(tables_dir, paste0(nm, ".rds")))
+  # eval_all is long (one row per protein and method): keep it as .rds only
+  if (nm != "eval_all") {
+    write.csv(obj, file.path(tables_dir, paste0(nm, ".csv")), row.names = FALSE)
+  }
 }
-saveRDS(eval_all, "tables/eval_all.rds")
-saveRDS(diag_all, "tables/diag_all.rds")
 ```
 
 ## RESULTS OF SIMULATED DATA
