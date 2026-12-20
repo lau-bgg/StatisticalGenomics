@@ -770,3 +770,8 @@ plot(ecdf(r$p)); abline(0, 1, col = "red")   # ¿dónde se separa de la diagonal
 - **Escalones:** los p-valores son discretos, como viste en el control.
 
 Cambiar ECDF y KS por histograma de pvalores y Q-Q plots
+
+```{r}
+res <- readRDS("results_by_scenario.rds")
+# head(res)
+```
